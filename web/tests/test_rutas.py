@@ -21,8 +21,11 @@ async def fake_player(vid, c, route):
     out = behaviour.get(route.name, lambda v: {"url": url(v)})(vid)
     return {"via": route.name, "cliente": c["key"], "headers": {}, "mime": "audio/mp4", **out}
 
+ytdlp_error = [None]
 def fake_extract(vid, use_cookies, clients, route=None):
     ytdlp_calls.append((clients, route.name if route else "directa"))
+    if ytdlp_error[0]:
+        raise yt_dlp.utils.DownloadError(f"ERROR: [youtube] {vid}: {ytdlp_error[0]}")
     raise yt_dlp.utils.DownloadError(f"ERROR: [youtube] {vid}: Sign in to confirm you’re not a bot. This helps protect our community.")
 
 def bot(v): raise RuntimeError(BOT)
@@ -156,6 +159,16 @@ async def run():
     behaviour["directa"] = edad
     good, detail = await expect_http(main.resolve("PPPPPPPPPPP"), 502)
     ok(main.ROUTES["directa"].fast.available(), "la directa sigue activa")
+
+    print("13b) vídeo retirado -> una sola segunda opinión con yt-dlp, no toda la cadena")
+    reset(); ytdlp_error[0] = "Video unavailable. This video is not available"
+    def retirado(v): raise RuntimeError("Este vídeo no está disponible")
+    behaviour["directa"] = retirado
+    good, detail = await expect_http(main.resolve("PPPPPPPPPP2"), 502)
+    ok(good and len(ytdlp_calls) == 1 and ytdlp_calls[0][0] != ["visionos"], f"1 intento con otro cliente ({ytdlp_calls})")
+    ok(all(st.paused_until == 0 for st in main._all_strategies()), "y ninguna vía queda en pausa por ello")
+    ok(all(c[0] == "directa" for c in calls), "sin repetir la pregunta por los túneles")
+    ytdlp_error[0] = None
 
     print("14) vigilante: IP nueva en un túnel -> se levantan sus pausas")
     reset(); r6 = main.ROUTES["warp6"]; r6.ip = "2a09::1"; r6.fast.paused_until = time.time() + 999; r6.fast.blocks = 2

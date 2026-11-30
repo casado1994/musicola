@@ -269,20 +269,24 @@ def _retry_minutes() -> int:
     return max(1, int(min(waits) / 60) + 1) if waits else 1
 
 
-def _resolve_sync(vid: str) -> dict:
+def _resolve_sync(vid: str, video_problem: bool = False) -> dict:
+    """Reserva con yt-dlp. video_problem=True: la vía rápida ya ha dicho que ESE vídeo no se puede
+    (retirado, privado, edad...); se pide una segunda opinión a un cliente distinto y, si coincide,
+    se deja ahí (antes se probaban todas las estrategias: lento y muchas peticiones para nada)."""
     # Primero la vía que funcionó más recientemente (sin perder tiempo en las que fallan).
     # Si la ruta directa está bloqueada por YouTube, se empieza por las que salen por WARP.
     blocked = not ROUTES["directa"].fast.available()
     last: Exception | None = None
     started = time.time()
+    votes = 1 if video_problem else 0
     for st in sorted(STRATEGIES, key=lambda x: (x.warp != blocked, -x.last_ok)) + [FALLBACK]:
         if not st.available():
             continue
         route = _warp_for_ytdlp() if st.warp else None
         if st.warp and route is None:
             continue
-        if st.clients == ["visionos"] and not (route.fast.available() if route else not blocked):
-            continue  # mismo cliente que la vía rápida, que YouTube acaba de bloquear por esa ruta
+        if st.clients == ["visionos"] and (video_problem or not (route.fast.available() if route else not blocked)):
+            continue  # mismo cliente que la vía rápida, que ya ha contestado (o YouTube lo bloquea por esa ruta)
         if last is not None and time.time() - started > 15:
             break  # no hacer esperar más: lo que falta se probará en la siguiente petición
         t0 = time.time()
@@ -298,6 +302,9 @@ def _resolve_sync(vid: str) -> dict:
                 # Problema de ESE vídeo (edad, privado...): no dice nada de la estrategia
                 st.last_error = msg[:160]
                 print(f"[musicola] {vid}: '{st.name}' no sirve para este vídeo ({msg[:120]})", flush=True)
+                votes += 1
+                if votes >= 2:
+                    break  # dos clientes distintos coinciden: el vídeo no se puede reproducir
                 continue
             note = st.failed(msg)
             print(f"[musicola] {vid}: '{st.name}' falló en {time.time() - t0:.1f}s ({msg[:150]})"
@@ -777,16 +784,18 @@ async def _resolve_any(vid: str, low: bool = False, avoid: str | None = None) ->
         raise Deferred("precarga no disponible ahora")
     # Petición real del usuario: primero la ruta directa y, si YouTube la bloquea, los túneles
     # en la misma petición (el usuario no nota nada).
+    video_problem = False
     for route in sorted(ROUTES.values(), key=lambda x: x.name == avoid):
         if not (route.up and route.api is not None and route.fast.available()):
             continue
         try:
             data = await _try_fast(route, vid)
         except VideoProblem:
+            video_problem = True
             break
         if data:
             return data
-    return await _resolve_timed(vid)  # reserva: yt-dlp (directo y por WARP)
+    return await _resolve_timed(vid, video_problem)  # reserva: yt-dlp (directo y por WARP)
 
 
 def _file_id(url: str) -> tuple | None:
@@ -922,11 +931,11 @@ EXTRACT_PARALLEL = int(os.environ.get("EXTRACT_PARALLEL", "2" if (_lim or 0) >= 
 _extract_lock = asyncio.Semaphore(EXTRACT_PARALLEL)
 
 
-async def _resolve_timed(vid: str) -> dict:
+async def _resolve_timed(vid: str, video_problem: bool = False) -> dict:
     async with _extract_lock:
         t0 = time.time()
         try:
-            return await asyncio.to_thread(_resolve_sync, vid)
+            return await asyncio.to_thread(_resolve_sync, vid, video_problem)
         finally:
             print(f"[musicola] {vid} resuelto en {time.time() - t0:.1f}s", flush=True)
 
