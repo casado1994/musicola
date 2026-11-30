@@ -476,7 +476,9 @@ async def _resolve_direct(vid: str, route: Route | None = None) -> dict:
             last = e
             if _is_bot_block(str(e)):
                 bots += 1
-                if bots >= 2:  # la IP está marcada: probar más clientes solo lo empeora
+                # La IP está marcada: probar más clientes solo lo empeora. Si ya venía
+                # bloqueada (esto es un sondeo tras la pausa), basta con una petición.
+                if bots >= (1 if route.fast.blocks else 2):
                     break
     raise RuntimeError(str(last))
 
@@ -1001,16 +1003,13 @@ async def _keep_alive(client: httpx.AsyncClient):
 
 
 async def _warm_up():
-    """Al arrancar, una única petición por la ruta directa: deja listo el identificador de
-    visitante y, si YouTube ya la tiene bloqueada, se sabe desde el principio (sin insistir)."""
+    """Al arrancar solo se prepara el identificador de visitante de la ruta directa (una visita
+    normal a la portada de YouTube), para que la primera canción no tenga que esperarlo.
+    No se pide ningún vídeo que el usuario no haya pedido."""
     await asyncio.sleep(2)
     direct = ROUTES["directa"]
-    if direct.fast.available() and direct.api is not None:
-        try:
-            if await _try_fast(direct, "jNQXAC9IVRw"):
-                print("[musicola] ruta directa disponible", flush=True)
-        except VideoProblem:
-            pass
+    if direct.api is not None:
+        await _visitor_data(direct)
 
 
 app = FastAPI(title="Musicola", lifespan=lifespan)
@@ -1732,6 +1731,13 @@ async def diag_rutas(v: str = "jNQXAC9IVRw"):
     out = {}
     for route in ROUTES.values():
         st = route.fast
+        if not route.proxy and route.api is not None:
+            try:  # la IP pública del servidor (no es una petición a YouTube)
+                tr = await route.api.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=8)
+                m = re.search(r"^ip=(\S+)", tr.text, re.M)
+                route.ip = m.group(1) if m else route.ip
+            except Exception:
+                pass
         res = {"conectada": route.up, "ip": route.ip or None,
                "estado": "activa" if st.available() else
                f"en pausa {int((st.paused_until - time.time()) / 60) + 1} min (YouTube la bloqueó)"}

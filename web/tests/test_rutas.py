@@ -83,6 +83,10 @@ async def run():
     ok(not main.ROUTES["warp6"].fast.available(), "warp6 queda en pausa")
     ok(sum(1 for c in calls if c[0] == "warp6") == 2, "solo 2 intentos en la ruta bloqueada (tope de clientes)")
 
+    calls.clear(); main.ROUTES["warp6"].fast.paused_until = 0  # termina la pausa: toca sondear
+    d = await main.resolve("DDDDDDDDDD2", low=True)
+    ok(calls.count(("warp6", "DDDDDDDDDD2")) == 1 and d["via"] == "warp4", "al volver de la pausa se sondea con UNA sola petición")
+
     print("5) todos los túneles bloqueados -> no se precarga y la directa ni se toca")
     reset(); behaviour["warp6"] = bot; behaviour["warp4"] = bot
     good, detail = await expect_http(main.resolve("EEEEEEEEEEE", low=True), 503)
