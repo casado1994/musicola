@@ -643,8 +643,8 @@ def _video_specific(msg: str) -> bool:
 
 
 def _warp_rotate(route: Route):
-    """Pide a warp.sh una identidad WARP nueva para ese túnel (como mucho cada 30 min)."""
-    if time.time() - route.last_rotate < 30 * 60:
+    """Pide a warp.sh una identidad WARP nueva para ese túnel (como mucho una vez por hora)."""
+    if time.time() - route.last_rotate < 60 * 60:
         return
     route.last_rotate = time.time()
     folder = os.path.join(WARP_DIR, route.name)
@@ -1506,17 +1506,19 @@ async def _prefetch_audio(vid: str, low: bool = False):
 
 
 @app.get("/api/prefetch/{vid}")
-async def prefetch(vid: str, audio: int = 0):
-    """Resuelve la URL del audio por adelantado (para que la siguiente canción empiece al instante)."""
+async def prefetch(vid: str, audio: int = 0, pre: int = 0):
+    """Prepara una canción por adelantado. Sin pre: el usuario la está tocando (petición real).
+    Con pre=1: "por si acaso" (la que quedó puesta al abrir la web): trabajo especulativo."""
     if not ID_RE.match(vid):
         raise HTTPException(400, "ID no válido")
-    # La precarga nunca compite con lo que el usuario está escuchando:
-    # si ya hay una extracción en marcha (o ya está en caché), no hace nada.
-    busy = _extract_lock.locked() and not DIRECT.available()  # la vía rápida apenas consume
-    if busy:
-        return {"ok": True, "skipped": True}
+    low = bool(pre) or not audio
     if audio:  # además de la URL, los primeros segundos de audio
-        asyncio.create_task(_prefetch_audio(vid))
+        if low and not _spec_routes():
+            return {"ok": True, "skipped": True}
+        if not any(x.up and x.fast.available() for x in ROUTES.values()):
+            # Sin vía rápida solo queda yt-dlp, que es caro: se deja para cuando se pulse de verdad
+            return {"ok": True, "skipped": True}
+        asyncio.create_task(_prefetch_audio(vid, low))
         return {"ok": True, "audio": True}
     hit = _url_cache.get(vid)
     if (hit and hit[0] > time.time()) or vid in _inflight:

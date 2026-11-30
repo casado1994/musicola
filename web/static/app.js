@@ -737,14 +737,16 @@ function prefetchMany(ids) {
   prefetchMany.t = setTimeout(() => queueHeads(ids.filter(Boolean).slice(0, 4)), 400);
 }
 
-function prefetch(id, audio = false) {
-  const key = id + (audio ? ":a" : "");
+// low=true: preparar "por si acaso" (p. ej. la canción que quedó puesta al abrir la web).
+// Sin low: la estás tocando ahora mismo, así que va por la vía rápida.
+function prefetch(id, audio = false, low = false) {
   if (playsLocal(id)) return;
-  if (audio) queueHeads([id], true); // Safari: la que estás tocando, la primera
+  if (audio) queueHeads([id], !low); // Safari: el principio, ya en este dispositivo
+  const key = id + (audio ? ":a" : "");
   if (prefetched.has(key)) return;
   prefetched.add(key);
   setTimeout(() => prefetched.delete(key), 3 * 3600 * 1000); // las URLs caducan a las ~4 h en el servidor
-  fetch(withToken(`/api/prefetch/${id}${audio ? "?audio=1" : ""}`)).catch(() => {});
+  fetch(withToken(`/api/prefetch/${id}?audio=${audio ? 1 : 0}${low ? "&pre=1" : ""}`)).catch(() => {});
 }
 $("#seek").addEventListener("input", () => { seeking = true; $("#t-cur").textContent = fmt(+$("#seek").value); });
 $("#seek").addEventListener("change", () => { audio.currentTime = +$("#seek").value; seeking = false; });
@@ -845,7 +847,7 @@ for (const [id, mode] of [["#results", "results"], ["#queue", "queue"], ["#favs"
     if (!t) return;
     if (e.pointerType === "mouse") return prefetch(t.id, true); // con ratón, pulsar es pulsar
     touchCancel();
-    touchPending = { id: t.id, x: e.clientX, y: e.clientY, timer: setTimeout(touchFire, 80) };
+    touchPending = { id: t.id, x: e.clientX, y: e.clientY, timer: setTimeout(touchFire, 60) };
   }, { passive: true });
 }
 document.addEventListener("pointermove", (e) => {
@@ -1037,7 +1039,7 @@ document.addEventListener("keydown", (e) => {
 // ella: iOS pausa las páginas en segundo plano). Así, al pulsar ▶ empieza al instante.
 function warmCurrent() {
   const t = current();
-  if (t) prefetch(t.id, true);
+  if (t) prefetch(t.id, true, true); // por si acaso: aún no la has pedido
   prefetchNext();
   if (state.results.length) setTimeout(() => prefetchMany(state.results.slice(0, 6).map((r) => r.id)), 1500);
 }
@@ -1046,7 +1048,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 // Arranque: restaura la última canción (sin reproducir automáticamente)
-if (current()) { playIndex(state.index, false); warmCurrent(); }
+if (current()) { playIndex(state.index, false); Offline.ready.then(warmCurrent); }
 {
   const sharedId = SHARED_ID;
   if (sharedId && /^[\w-]{11}$/.test(sharedId)) {

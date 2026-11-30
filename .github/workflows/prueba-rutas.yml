@@ -63,6 +63,8 @@ jobs:
         run: |
           curl -fsS -m 180 localhost:8000/diag/rutas | python3 -m json.tool || true
           docker exec mprueba sh -c 'for d in /tmp/warp/*; do echo "== $d"; sed "s/^PrivateKey.*/PrivateKey = (oculta)/" $d/wireproxy.conf; done' || true
+      - name: ¿Misma IP en la petición y en la descarga? (varias rondas)
+        run: docker exec mprueba python3 tests/prueba_tunel.py 2>&1 | grep -v '^\[musicola\]' || true
       - name: Registro del contenedor
         if: always()
         run: docker logs mprueba 2>&1 | grep -v "GET /healthz" | tail -60
