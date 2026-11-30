@@ -49,3 +49,10 @@ jobs:
           echo
           curl -fsS localhost:8000/healthz | tee h.json
           grep -q '"generador_tokens":true' h.json || { docker logs musicola-test; exit 1; }
+      # Salida por Cloudflare WARP (sin cookies): se informa, sin bloquear la publicación
+      - name: Probar las rutas de salida (directa y WARP)
+        run: |
+          for i in $(seq 1 30); do curl -fsS localhost:8000/healthz | grep -q '"warp":"conectado' && break; sleep 3; done
+          curl -fsS localhost:8000/healthz; echo
+          curl -fsS -m 90 localhost:8000/diag/rutas; echo
+          docker logs musicola-test 2>&1 | grep -i "warp" | tail -20 || true

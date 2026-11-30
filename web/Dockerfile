@@ -21,8 +21,20 @@ RUN set -e; \
     rm /tmp/pot.zip; \
     python -c "import yt_dlp_plugins.extractor.getpot_bgutil_http"
 
+# Cloudflare WARP sin permisos especiales: wgcf (registro) + wireproxy (túnel -> proxy local).
+# Da al servidor una salida a Internet que YouTube no trata como centro de datos: sin cookies.
+ARG WGCF_VERSION=2.2.30
+ARG WIREPROXY_VERSION=v1.1.3
+RUN set -e; a="${TARGETARCH:-amd64}"; \
+    python -c "import sys, urllib.request as u; u.urlretrieve(sys.argv[1], '/usr/local/bin/wgcf'); u.urlretrieve(sys.argv[2], '/tmp/wp.tgz')" \
+        "https://github.com/ViRb3/wgcf/releases/download/v${WGCF_VERSION}/wgcf_${WGCF_VERSION}_linux_$a" \
+        "https://github.com/windtf/wireproxy/releases/download/${WIREPROXY_VERSION}/wireproxy_linux_$a.tar.gz"; \
+    tar -xzf /tmp/wp.tgz -C /usr/local/bin wireproxy; rm /tmp/wp.tgz; \
+    chmod +x /usr/local/bin/wgcf /usr/local/bin/wireproxy; \
+    wgcf --help >/dev/null; wireproxy --version
+
 COPY . .
-RUN chmod +x start.sh
+RUN chmod +x start.sh warp.sh
 
 # Menos memoria: limita el montón de JavaScript de Deno y la fragmentación de Python
 ENV DENO_V8_FLAGS=--max-old-space-size=192 \

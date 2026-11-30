@@ -275,8 +275,9 @@ audio.addEventListener("error", async () => {
     else why = "el navegador no pudo leer el audio";
   } catch (e) { why = "sin conexión con el servidor"; }
   setStatus(`No se pudo reproducir «${t.title}»: ${why}`);
-  if (/not a bot|Sign in/i.test(why)) {
-    $("#status").innerHTML += ' — <a href="/cookies" style="color:var(--accent)">Actualizar cookies</a>';
+  if (/not a bot|Sign in|no eres un bot/i.test(why)) {
+    // YouTube ha limitado al servidor: cambia de salida él solo, no hay que hacer nada
+    setStatus(`YouTube está limitando el servidor ahora mismo. Se reintenta solo en unos segundos…`);
   }
   if (++errorStreak < 3 && state.index < state.queue.length - 1) setTimeout(() => next(true), 2500);
 });
