@@ -21,21 +21,7 @@ La carpeta `web/` tiene Musicola como página web, para usarla desde cualquier n
 
 Lo que hay que saber:
 - **Se duerme tras 15 minutos sin uso.** La primera visita después tarda alrededor de un minuto en arrancar.
-- **YouTube a veces bloquea servidores en la nube** (*"Sign in to confirm you're not a bot"*). La web está montada para que eso no la pare, sin cookies:
-
-### Cómo evita la web los bloqueos de YouTube
-
-1. **Tres salidas a Internet.** La IP del servidor (`directa`) y dos túneles gratuitos de Cloudflare WARP (`warp6`, con IPv6, y `warp4`, con IPv4). YouTube las valora por separado: si bloquea una, la misma canción sale por otra sin que se note.
-2. **La IP del servidor solo hace lo que tú pides.** Las precargas (preparar los primeros resultados y las siguientes de la cola) son lo que más hace desconfiar a YouTube: salen solo por los túneles, con ritmo y con un tope por hora. Al poner una canción precargada, el resto del audio baja por la ruta directa.
-3. **Sin insistir.** Si YouTube bloquea una salida, se deja descansar (cada vez más tiempo) en vez de reintentar, y los túneles piden una identidad nueva.
-4. **Lo ya escuchado no vuelve a pedirse.** El audio completo se guarda en el navegador (hasta 600 MB): al repetir una canción no hace falta ni el servidor ni YouTube, y sigue sonando aunque el servidor esté limitado o no haya cobertura.
-5. **Se mantiene al día sola.** Cada noche un workflow mira si hay versión nueva de `yt-dlp`, la prueba y la sube; el servidor se reconstruye con ella (y con los datos de cliente de YouTube actualizados).
-
-Para ver el estado: `/diag/rutas` (prueba cada salida de principio a fin), `/healthz` y `/debug`.
-
-Variables opcionales: `WARP=0` (sin túneles), `SPEC_PER_HOUR` (tope de precargas por hora, 150), `SPEC_VIA_DIRECT=1` (precargas por la IP del servidor, como antes). Las cookies (`YT_COOKIES` o la página `/cookies`) siguen existiendo como último recurso, pero ya no hacen falta.
-
-Ninguna de estas medidas puede *garantizar* que YouTube no bloquee un servidor de un centro de datos; lo único que YouTube no bloquea es una conexión doméstica.
+- **YouTube a veces bloquea servidores en la nube.** Sale el error *"Sign in to confirm you're not a bot"*. Para evitarlo, exporta las cookies de YouTube de tu navegador en formato `cookies.txt` (con una extensión como "Get cookies.txt LOCALLY") y pega el contenido en la variable `YT_COOKIES` en Render. Usa una cuenta secundaria de Google, no la principal.
 
 ## Android Auto 🚗
 

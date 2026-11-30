@@ -10,7 +10,6 @@ import asyncio
 import os
 import re
 import time
-from collections import deque
 from contextlib import asynccontextmanager
 
 import httpx
@@ -19,7 +18,6 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
-from urllib.parse import parse_qs, urlsplit
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -154,39 +152,24 @@ FAST_CLIENT = os.environ.get("FAST_CLIENT", "0" if COOKIE_FILE else "1") != "0"
 
 
 # ---- Rutas de salida a Internet ----
-# "directa": la IP del servidor. La más rápida. Se reserva para lo que el usuario pide de verdad
-#            (poner una canción): cuantas menos peticiones salgan de ella, menos motivos tiene
-#            YouTube para marcarla ("confirma que no eres un bot").
-# "warp6" y "warp4": dos túneles Cloudflare WARP independientes (warp.sh), uno con salida IPv6 y
-#            otro IPv4: dos IP más, gratis, sin cuenta y SIN COOKIES. Por ellos sale el trabajo
-#            especulativo (precargas) y son la reserva inmediata si YouTube bloquea la directa.
-#            YouTube las valora por separado: en las pruebas, con la directa y la IPv6 bloqueadas
-#            la IPv4 seguía funcionando, y al revés.
-# Cada túnel sale siempre con la misma familia de IP a propósito: las URLs de audio de YouTube
-# solo valen para la IP que las pidió. Por lo mismo, cada canción recuerda su ruta y el audio
-# se baja por ella.
+# "directa": la IP del servidor. Es la más rápida, pero YouTube bloquea de vez en cuando las IP
+#            de centros de datos ("confirma que no eres un bot").
+# "warp":    túnel Cloudflare WARP (warp.sh), ofrecido como proxy local. Sale con una IP de
+#            Cloudflare, que YouTube trata como un usuario normal. Gratis, sin cuenta y SIN COOKIES.
+# Cada canción recuerda por qué ruta se resolvió: las URLs de audio de YouTube solo valen
+# para la IP que las pidió, así que el audio se descarga por esa misma ruta.
+WARP_PROXY = os.environ.get("WARP_PROXY", "http://127.0.0.1:" + os.environ.get("WARP_PORT", "40001"))
 WARP_DIR = os.environ.get("WARP_DIR", "/tmp/warp")
-WARP_ROUTES: dict[str, str] = {}
-if os.environ.get("WARP", "1") != "0":
-    if os.environ.get("WARP_PROXIES"):  # para pruebas: "warp6=http://127.0.0.1:40001,warp4=..."
-        WARP_ROUTES = dict(x.split("=", 1) for x in os.environ["WARP_PROXIES"].split(",") if "=" in x)
-    elif os.path.exists("/usr/local/bin/wireproxy"):
-        WARP_ROUTES = {"warp6": "http://127.0.0.1:40001", "warp4": "http://127.0.0.1:40002"}
-WARP_ENABLED = bool(WARP_ROUTES)
-
-
-def _is_bot_block(msg: str) -> bool:
-    """¿El error es el "confirma que no eres un bot" de YouTube (IP marcada)?"""
-    return bool(re.search(r"not a bot|no eres un bot|no eres un robot", msg.lower().replace("’", "'")))
+WARP_ENABLED = os.environ.get("WARP", "1") != "0" and (
+    os.path.exists("/usr/local/bin/wireproxy") or bool(os.environ.get("WARP_PROXY")))
 
 
 class Strategy:
     def __init__(self, name: str, use_cookies: bool, clients: list[str] | None, enabled: bool,
-                 warp: bool = False):
+                 proxy: str | None = None):
         self.name, self.use_cookies, self.clients, self.enabled = name, use_cookies, clients, enabled
-        self.warp = warp  # False = ruta directa; True = por un túnel WARP
+        self.proxy = proxy  # None = ruta directa
         self.failures = 0
-        self.blocks = 0   # bloqueos "no eres un bot" seguidos (alarga la pausa)
         self.paused_until = 0.0
         self.ok = 0
         self.total_s = 0.0
@@ -196,28 +179,6 @@ class Strategy:
     def available(self) -> bool:
         return self.enabled and time.time() >= self.paused_until
 
-    def succeeded(self, t0: float):
-        self.failures = self.blocks = 0
-        self.ok += 1
-        self.total_s += time.time() - t0
-        self.last_ok = time.time()
-
-    def failed(self, msg: str) -> str:
-        """Anota un fallo y decide la pausa. Con "no eres un bot" NO se insiste: cada intento
-        mientras YouTube desconfía alarga el bloqueo, así que se pausa al primero y cada vez más."""
-        self.last_error = msg[:160]
-        if _is_bot_block(msg):
-            self.blocks += 1
-            self.failures = 0
-            self.paused_until = time.time() + min(20 * 60 * self.blocks, 3 * 3600)
-            return f"bloqueada por YouTube: en pausa {int((self.paused_until - time.time()) / 60)} min"
-        self.failures += 1
-        if self.failures >= 3:
-            self.failures = 0
-            self.paused_until = time.time() + 30 * 60
-            return "en pausa 30 min tras 3 fallos seguidos"
-        return ""
-
 
 STRATEGIES = [
     Strategy("token", use_cookies=False, clients=["mweb"], enabled=POT_ENABLED),
@@ -225,15 +186,15 @@ STRATEGIES = [
 ]
 if WARP_ENABLED:  # las mismas, saliendo por WARP
     STRATEGIES += [
-        Strategy("atajo-warp", use_cookies=False, clients=["visionos"], enabled=True, warp=True),
-        Strategy("token-warp", use_cookies=False, clients=["mweb"], enabled=POT_ENABLED, warp=True),
-        Strategy("normal-warp", use_cookies=False, clients=None, enabled=True, warp=True),
+        Strategy("atajo-warp", use_cookies=False, clients=["visionos"], enabled=True, proxy=WARP_PROXY),
+        Strategy("token-warp", use_cookies=False, clients=["mweb"], enabled=POT_ENABLED, proxy=WARP_PROXY),
+        Strategy("normal-warp", use_cookies=False, clients=None, enabled=True, proxy=WARP_PROXY),
     ]
 # Último recurso: clientes por defecto de yt-dlp por la ruta directa (con cookies solo si alguien las subió)
 FALLBACK = Strategy("cookies", use_cookies=True, clients=None, enabled=True)
 
 
-def _extract_audio(vid: str, use_cookies: bool, clients: list[str] | None, route: "Route | None" = None) -> dict:
+def _extract_audio(vid: str, use_cookies: bool, clients: list[str] | None, proxy: str | None = None) -> dict:
     yt_args = {"skip": ["hls", "dash", "translated_subs"]}
     if clients:
         yt_args["player_client"] = clients
@@ -243,80 +204,50 @@ def _extract_audio(vid: str, use_cookies: bool, clients: list[str] | None, route
     opts = _ydl_opts(format=AUDIO_FORMAT, extractor_args=extractor_args)
     if not use_cookies:
         opts.pop("cookiefile", None)
-    if route is not None and route.proxy:
-        opts["proxy"] = route.proxy
+    if proxy:
+        opts["proxy"] = proxy
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
     return {
-        "via": route.name if route is not None else "directa",
+        "via": "warp" if proxy else "directa",
         "url": info["url"],
         "headers": info.get("http_headers") or {},
         "mime": "audio/mp4" if info.get("ext") == "m4a" else f"audio/{info.get('ext', 'webm')}",
     }
 
 
-def _warp_for_ytdlp() -> "Route | None":
-    """Túnel WARP para yt-dlp: uno conectado y, si puede ser, que YouTube no tenga bloqueado."""
-    ups = [x for x in ROUTES.values() if x.proxy and x.up]
-    ups.sort(key=lambda x: not x.fast.available())
-    return ups[0] if ups else None
-
-
-def _retry_minutes() -> int:
-    """Minutos hasta que vuelva a probarse alguna vía (para el mensaje al usuario)."""
-    waits = [st.paused_until - time.time() for st in [*(x.fast for x in ROUTES.values()), *STRATEGIES, FALLBACK]
-             if st.enabled and st.paused_until > time.time()]
-    return max(1, int(min(waits) / 60) + 1) if waits else 1
-
-
-def _resolve_sync(vid: str, video_problem: bool = False) -> dict:
-    """Reserva con yt-dlp. video_problem=True: la vía rápida ya ha dicho que ESE vídeo no se puede
-    (retirado, privado, edad...); se pide una segunda opinión a un cliente distinto y, si coincide,
-    se deja ahí (antes se probaban todas las estrategias: lento y muchas peticiones para nada)."""
+def _resolve_sync(vid: str) -> dict:
     # Primero la vía que funcionó más recientemente (sin perder tiempo en las que fallan).
     # Si la ruta directa está bloqueada por YouTube, se empieza por las que salen por WARP.
     blocked = not ROUTES["directa"].fast.available()
-    last: Exception | None = None
-    started = time.time()
-    votes = 1 if video_problem else 0
-    for st in sorted(STRATEGIES, key=lambda x: (x.warp != blocked, -x.last_ok)) + [FALLBACK]:
-        if not st.available():
+    warp_up = "warp" in ROUTES and ROUTES["warp"].up
+    for st in sorted(STRATEGIES, key=lambda x: (bool(x.proxy) != blocked, -x.last_ok)):
+        if not st.available() or (st.proxy and not warp_up):
             continue
-        route = _warp_for_ytdlp() if st.warp else None
-        if st.warp and route is None:
-            continue
-        if st.clients == ["visionos"] and (video_problem or not (route.fast.available() if route else not blocked)):
-            continue  # mismo cliente que la vía rápida, que ya ha contestado (o YouTube lo bloquea por esa ruta)
-        if last is not None and time.time() - started > 15:
-            break  # no hacer esperar más: lo que falta se probará en la siguiente petición
         t0 = time.time()
         try:
-            data = _extract_audio(vid, st.use_cookies, st.clients, route)
-            st.succeeded(t0)
+            data = _extract_audio(vid, st.use_cookies, st.clients, st.proxy)
+            st.failures = 0
+            st.ok += 1
+            st.total_s += time.time() - t0
+            st.last_ok = time.time()
             print(f"[musicola] {vid}: '{st.name}' OK en {time.time() - t0:.1f}s", flush=True)
             return data
         except Exception as e:
-            last = e
-            msg = (str(e).splitlines() or [type(e).__name__])[0]
-            if _video_specific(msg) and not _is_bot_block(msg):
-                # Problema de ESE vídeo (edad, privado...): no dice nada de la estrategia
-                st.last_error = msg[:160]
-                print(f"[musicola] {vid}: '{st.name}' no sirve para este vídeo ({msg[:120]})", flush=True)
-                votes += 1
-                if votes >= 2:
-                    break  # dos clientes distintos coinciden: el vídeo no se puede reproducir
-                continue
-            note = st.failed(msg)
-            print(f"[musicola] {vid}: '{st.name}' falló en {time.time() - t0:.1f}s ({msg[:150]})"
-                  + (f" -> {note}" if note else ""), flush=True)
-    if last is None:
-        # Todo está en pausa porque YouTube desconfía del servidor: se contesta al momento,
-        # sin gastar más peticiones (insistir es justo lo que alarga los bloqueos).
-        raise yt_dlp.utils.DownloadError(
-            f"YouTube está limitando el servidor; se reintenta solo en unos {_retry_minutes()} min")
-    if isinstance(last, yt_dlp.utils.DownloadError):
-        raise last
-    raise yt_dlp.utils.DownloadError(str(last))
+            st.failures += 1
+            st.last_error = str(e).splitlines()[0][:160]
+            msg = str(e).splitlines()[0][:150]
+            print(f"[musicola] {vid}: '{st.name}' falló en {time.time() - t0:.1f}s ({msg})", flush=True)
+            if st.failures >= 3:
+                st.paused_until = time.time() + 30 * 60
+                st.failures = 0
+                print(f"[musicola] '{st.name}' en pausa 30 min tras 3 fallos seguidos", flush=True)
+    t0 = time.time()
+    data = _extract_audio(vid, FALLBACK.use_cookies, FALLBACK.clients)
+    FALLBACK.ok += 1
+    FALLBACK.total_s += time.time() - t0
+    print(f"[musicola] {vid}: 'cookies' OK en {time.time() - t0:.1f}s", flush=True)
+    return data
 
 
 _inflight: dict[str, asyncio.Future] = {}
@@ -328,7 +259,7 @@ _inflight: dict[str, asyncio.Future] = {}
 # Si falla (p. ej. YouTube pide cuenta), se usa la cadena de yt-dlp de siempre.
 # Datos de los clientes copiados de yt-dlp (yt_dlp/extractor/youtube/_base.py).
 FAST_DIRECT = os.environ.get("FAST_DIRECT", "1") != "0"
-_BUILTIN_CLIENTS = [
+DIRECT_CLIENTS = [
     {
         "key": "visionos", "name": "VISIONOS", "id": 101, "version": "1.02",
         "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
@@ -340,82 +271,30 @@ _BUILTIN_CLIENTS = [
         "ctx": {"deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L"},
     },
 ]
-
-
-def _ytdlp_clients() -> dict[str, dict]:
-    """Definiciones de cliente del yt-dlp instalado, en nuestro formato.
-    YouTube va retirando versiones antiguas de sus aplicaciones; yt-dlp las mantiene al día,
-    y como yt-dlp se actualiza solo (workflow diario), la vía rápida también."""
-    from yt_dlp.extractor.youtube import _base
-    out = {}
-    for key, c in _base.INNERTUBE_CLIENTS.items():
-        try:
-            ctx = dict(c["INNERTUBE_CONTEXT"]["client"])
-            name, version = ctx.pop("clientName"), ctx.pop("clientVersion")
-            ua = ctx.pop("userAgent", None)
-            ctx.pop("hl", None)
-            gvs = c.get("GVS_PO_TOKEN_POLICY") or {}
-            https = next((v for k, v in gvs.items() if getattr(k, "value", k) == "https"), None)
-            out[key] = {
-                "key": key, "name": name, "id": int(c["INNERTUBE_CONTEXT_CLIENT_NAME"]), "version": version,
-                "ua": ua, "ctx": ctx, "prio": c.get("priority") or 0,
-                # ¿sirve para una petición suelta, sin JavaScript, sin cuenta y sin tokens?
-                "simple": bool(ua) and not c.get("REQUIRE_JS_PLAYER") and not c.get("REQUIRE_AUTH")
-                and not getattr(c.get("PLAYER_PO_TOKEN_POLICY"), "required", False),
-                "token": bool(getattr(https, "required", False)),  # el audio pide token: peor candidato
-            }
-        except Exception:
-            continue
-    return out
-
-
-def _load_clients() -> list[dict]:
-    """Clientes para la vía rápida. Se usan los ya probados aquí (visionos y, de reserva,
-    android_vr) con los datos al día de yt-dlp. Solo si yt-dlp retira el que no necesita token
-    (señal de que YouTube lo ha cerrado) se cogen en su lugar los que yt-dlp ofrezca del mismo tipo."""
-    try:
-        found = _ytdlp_clients()
-        simple = {k: c for k, c in found.items() if c["simple"]}
-        chosen = [simple[k] for k in ("visionos",) if k in simple and not simple[k]["token"]]
-        if not chosen:
-            chosen = sorted((c for k, c in simple.items() if not c["token"] and k != "android_vr"),
-                            key=lambda c: -c["prio"])[:2]
-        if "android_vr" in simple:
-            chosen.append(simple["android_vr"])
-        if chosen:
-            return chosen
-    except Exception as e:
-        print(f"[musicola] no se pudieron leer los clientes de yt-dlp ({e}); uso los incluidos", flush=True)
-    return [dict(c) for c in _BUILTIN_CLIENTS]
-
-
-DIRECT_CLIENTS = _load_clients()
-print("[musicola] clientes de la vía rápida: " + ", ".join(f"{c['key']} {c['version']}" for c in DIRECT_CLIENTS), flush=True)
-
-
 class Route:
     def __init__(self, name: str, proxy: str | None):
         self.name, self.proxy = name, proxy
         self.api: httpx.AsyncClient | None = None  # peticiones a YouTube (innertube)
         self.dl: httpx.AsyncClient | None = None   # descarga del audio
         self.visitor = {"data": None, "exp": 0.0}  # cada ruta tiene su identificador de visitante
-        self.fast = Strategy("rapida" if not proxy else f"rapida-{name}", False, None, FAST_DIRECT, bool(proxy))
+        self.fast = Strategy("rapida" if not proxy else "rapida-warp", False, None, FAST_DIRECT, proxy)
         self.up = proxy is None  # WARP: lo confirma _warp_monitor
         self.ip = ""
+        self.blocks = 0          # bloqueos "no eres un bot" seguidos (alarga la pausa)
         self.last_rotate = 0.0
-        self.rejected: deque[float] = deque(maxlen=3)  # descargas que YouTube rechazó (403) por esta ruta
-        self.check = asyncio.Event()  # despierta al vigilante del túnel
 
 
 ROUTES: dict[str, Route] = {"directa": Route("directa", None)}
-for _name, _proxy in WARP_ROUTES.items():
-    ROUTES[_name] = Route(_name, _proxy)
+if WARP_ENABLED:
+    ROUTES["warp"] = Route("warp", WARP_PROXY)
 DIRECT = ROUTES["directa"].fast
 _direct_http: httpx.AsyncClient | None = None  # = ROUTES["directa"].api
+_warp_check = asyncio.Event()
 
 
-def _all_strategies() -> list[Strategy]:
-    return [*(x.fast for x in ROUTES.values()), *STRATEGIES, FALLBACK]
+def _is_bot_block(msg: str) -> bool:
+    m = msg.lower()
+    return "bot" in m or "sign in to confirm" in m or "inicia sesión para confirmar" in m
 
 
 async def _visitor_data(route: Route, refresh: bool = False) -> str | None:
@@ -465,16 +344,14 @@ async def _direct_player(vid: str, c: dict, route: Route) -> dict:
         raise RuntimeError("sin audio disponible")
     pool = [f for f in fmts if not f.get("audioTrack") or f["audioTrack"].get("audioIsDefault")] or fmts
     mp4 = [f for f in pool if f["mimeType"].startswith("audio/mp4")]
-    aac = [f for f in mp4 if "mp4a.40.2" in f["mimeType"]]  # AAC-LC: lo entienden todos los navegadores
-    best = max(aac or mp4 or pool, key=lambda f: f.get("bitrate") or 0)
-    return {"via": route.name, "cliente": c["key"], "url": best["url"], "headers": {"User-Agent": c["ua"]},
+    best = max(mp4 or pool, key=lambda f: f.get("bitrate") or 0)
+    return {"via": route.name, "url": best["url"], "headers": {"User-Agent": c["ua"]},
             "mime": best["mimeType"].split(";")[0]}
 
 
 async def _resolve_direct(vid: str, route: Route | None = None) -> dict:
     route = route or ROUTES["directa"]
     last = None
-    bots = 0
     for c in list(DIRECT_CLIENTS):
         try:
             data = await _direct_player(vid, c, route)
@@ -486,25 +363,12 @@ async def _resolve_direct(vid: str, route: Route | None = None) -> dict:
             raise  # fallo de conexión (p. ej. túnel caído): no es cosa del cliente de YouTube
         except Exception as e:
             last = e
-            if _is_bot_block(str(e)):
-                bots += 1
-                # La IP está marcada: probar más clientes solo lo empeora. Si ya venía
-                # bloqueada (esto es un sondeo tras la pausa), basta con una petición.
-                if bots >= (1 if route.fast.blocks else 2):
-                    break
     raise RuntimeError(str(last))
 
 
 # ---- Búsqueda y radio directas (igual que la extensión: extension/yt.js) ----
 WEB_CLIENT = {"name": "WEB", "id": 1, "version": "2.20260708.00.00"}
 MUSIC_CLIENT = {"name": "WEB_REMIX", "id": 67, "version": "1.20260707.12.00"}
-try:  # las versiones al día, del yt-dlp instalado
-    _yc = _ytdlp_clients()
-    for _mine, _key in ((WEB_CLIENT, "web"), (MUSIC_CLIENT, "web_music")):
-        if _yc.get(_key, {}).get("name") == _mine["name"]:
-            _mine["version"] = _yc[_key]["version"]
-except Exception:
-    pass
 DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
 
 
@@ -646,271 +510,101 @@ async def _direct_radio(vid: str) -> list[dict]:
     return _panel(j, vid)
 
 
-# Errores que son de ESE vídeo (edad, privado, retirado...) y no de la vía usada.
-# Con palabras completas: "age" no debe casar con "API page", ni "live" con "deliver".
-_VIDEO_ERRORS = re.compile(
-    r"\b(edad|age|privad[oa]|private|unavailable|eliminad[oa]|removed|copyright|miembros|members|live)\b"
-    r"|no está disponible|not available|isn.t available|en directo")
+_VIDEO_ERRORS = ("edad", "age", "privad", "private", "no está disponible", "unavailable",
+                 "not available", "eliminado", "removed", "copyright", "miembros", "members", "en directo", "live")
 
 
 def _video_specific(msg: str) -> bool:
-    return bool(_VIDEO_ERRORS.search(msg.lower()))
+    m = msg.lower()
+    return any(k in m for k in _VIDEO_ERRORS)
 
 
 def _warp_rotate(route: Route):
-    """Pide a warp.sh una identidad WARP nueva para ese túnel (como mucho una vez por hora)."""
-    if time.time() - route.last_rotate < 60 * 60:
+    """Pide a warp.sh una identidad WARP nueva (como mucho cada 30 min)."""
+    if time.time() - route.last_rotate < 30 * 60:
         return
     route.last_rotate = time.time()
-    folder = os.path.join(WARP_DIR, route.name)
     try:
-        open(os.path.join(folder, "rotate"), "w").close()
-        with open(os.path.join(folder, "pid")) as f:
+        open(os.path.join(WARP_DIR, "rotate"), "w").close()
+        with open(os.path.join(WARP_DIR, "pid")) as f:
             os.kill(int(f.read().strip()), 15)
         route.up = False
         route.visitor["exp"] = 0
-        route.check.set()
-        print(f"[musicola] {route.name}: se pide una identidad WARP nueva", flush=True)
+        _warp_check.set()
+        print("[musicola] WARP: se pide una identidad nueva", flush=True)
     except Exception as e:
-        print(f"[musicola] {route.name}: no se pudo renovar la identidad ({e})", flush=True)
+        print(f"[musicola] WARP: no se pudo renovar la identidad ({e})", flush=True)
 
 
-class Deferred(Exception):
-    """Trabajo especulativo que ahora no conviene hacer (no es un error)."""
-
-
-class VideoProblem(Exception):
-    """El fallo es de ESE vídeo (edad, privado...), no de la vía."""
-
-
-async def _try_fast(route: Route, vid: str) -> dict | None:
-    """Un intento por la vía rápida de una ruta. Devuelve los datos, None si esa ruta no ha
-    servido (ya queda anotado y, si toca, en pausa) o lanza VideoProblem."""
-    st = route.fast
-    t0 = time.time()
-    try:
-        data = await _resolve_direct(vid, route)
-    except httpx.TransportError as e:
-        st.last_error = f"sin conexión: {type(e).__name__}"
-        print(f"[musicola] {vid}: '{st.name}' sin conexión ({type(e).__name__})", flush=True)
-        if route.proxy:  # túnel caído: lo revisa su vigilante
-            route.up = False
-            route.check.set()
-        return None
-    except Exception as e:
-        msg = str(e)
-        if _video_specific(msg) and not _is_bot_block(msg):
-            st.last_error = msg[:160]
-            print(f"[musicola] {vid}: '{st.name}' no sirve para este vídeo ({msg[:100]})", flush=True)
-            raise VideoProblem(msg) from e
-        note = st.failed(msg)
-        route.visitor["exp"] = 0  # la próxima vez, identificador de visitante nuevo
-        print(f"[musicola] {vid}: '{st.name}' falló en {time.time() - t0:.1f}s ({msg[:150]})"
-              + (f" -> {note}" if note else ""), flush=True)
-        if route.proxy and _is_bot_block(msg):
-            _warp_rotate(route)
-        return None
-    st.succeeded(t0)
-    print(f"[musicola] {vid}: '{st.name}' OK en {time.time() - t0:.1f}s", flush=True)
-    return data
-
-
-# ---- Trabajo especulativo (precargas) ----
-# Lo que el usuario no ha pedido todavía (preparar los primeros resultados, las siguientes de la
-# cola...) es lo que antes hizo que YouTube bloqueara al servidor: muchas peticiones seguidas que
-# ninguna persona haría. Ahora:
-#   - sale SOLO por los túneles WARP, nunca por la IP del servidor (salvo que no haya WARP);
-#   - con ritmo (una cada SPEC_GAP segundos) y con un tope por hora;
-#   - si YouTube bloquea los túneles, se deja de precargar en vez de insistir;
-#   - no usa yt-dlp (caro en CPU y en peticiones) ni cuenta como "fallo" si no se puede.
-# Cuando el usuario pone de verdad una canción precargada, se pide otra vez por la ruta directa
-# (una sola petición, como cualquier persona que abre un vídeo) y el resto del audio baja por ahí.
-SPEC_GAP = float(os.environ.get("SPEC_GAP", "1.2"))
-SPEC_PER_HOUR = int(os.environ.get("SPEC_PER_HOUR", "150"))
-SPEC_VIA_DIRECT = os.environ.get("SPEC_VIA_DIRECT", "0") == "1"  # volver al comportamiento antiguo
-_spec_times: deque[float] = deque()
-_spec_lock = asyncio.Lock()
-_spec_last = 0.0
-
-
-def _spec_count() -> int:
-    now = time.time()
-    while _spec_times and _spec_times[0] < now - 3600:
-        _spec_times.popleft()
-    return len(_spec_times)
-
-
-def _spec_routes() -> list[Route]:
-    """Rutas por las que puede salir ahora una precarga (vacío = mejor no precargar)."""
-    direct = ROUTES["directa"]
-    warps = [x for x in ROUTES.values() if x.proxy]
-    if SPEC_VIA_DIRECT or not warps:
-        return [direct] if direct.fast.available() else []
-    ready = [x for x in warps if x.up and x.fast.available()]
-    if ready:
-        return ready
-    if any(x.up for x in warps):
-        return []  # hay túnel pero YouTube lo tiene bloqueado: es momento de no llamar la atención
-    # Ningún túnel conectado (p. ej. recién arrancado): algo de precarga por la directa, con mucho menos tope
-    return [direct] if direct.fast.available() and _spec_count() < SPEC_PER_HOUR // 5 else []
-
-
-def _spec_budget() -> int:
-    # Con la ruta directa bloqueada, los túneles son lo único que queda: se cuidan más
-    return SPEC_PER_HOUR if ROUTES["directa"].fast.available() else SPEC_PER_HOUR // 3
-
-
-async def _spec_gate():
-    """Turno para una resolución especulativa: ritmo y tope por hora."""
-    global _spec_last
-    async with _spec_lock:
-        if _spec_count() >= _spec_budget():
-            raise Deferred("tope de precargas por hora alcanzado")
-        wait = _spec_last + SPEC_GAP - time.time()
-        if wait > 0:
-            await asyncio.sleep(wait)
-        _spec_last = time.time()
-        _spec_times.append(_spec_last)
-
-
-async def _resolve_any(vid: str, low: bool = False, avoid: str | None = None) -> dict:
-    """avoid: ruta que acaba de dar una URL que YouTube rechazó al descargar; se deja para el final."""
-    if low:
-        for route in sorted(_spec_routes(), key=lambda x: x.name == avoid):
-            if route.api is None:
-                continue
-            try:
-                data = await _try_fast(route, vid)
-            except VideoProblem as e:
-                raise Deferred(str(e)) from e
-            if data:
-                data["spec"] = bool(route.proxy)  # precargada por un túnel: al reproducirla se pasa a la directa
-                return data
-        raise Deferred("precarga no disponible ahora")
-    # Petición real del usuario: primero la ruta directa y, si YouTube la bloquea, los túneles
-    # en la misma petición (el usuario no nota nada).
-    video_problem = False
-    for route in sorted(ROUTES.values(), key=lambda x: x.name == avoid):
-        if not (route.up and route.api is not None and route.fast.available()):
+async def _resolve_any(vid: str) -> dict:
+    # Vía rápida: primero por la ruta directa y, si YouTube la bloquea, por WARP en la misma petición
+    for route in list(ROUTES.values()):
+        st = route.fast
+        if not (route.up and route.api is not None and st.available()):
             continue
+        t0 = time.time()
         try:
-            data = await _try_fast(route, vid)
-        except VideoProblem:
-            video_problem = True
-            break
-        if data:
+            data = await _resolve_direct(vid, route)
+            st.failures = 0
+            route.blocks = 0
+            st.ok += 1
+            st.total_s += time.time() - t0
+            st.last_ok = time.time()
+            print(f"[musicola] {vid}: '{st.name}' OK en {time.time() - t0:.1f}s", flush=True)
             return data
-    return await _resolve_timed(vid, video_problem)  # reserva: yt-dlp (directo y por WARP)
+        except httpx.TransportError as e:
+            st.last_error = f"sin conexión: {type(e).__name__}"
+            print(f"[musicola] {vid}: '{st.name}' sin conexión ({type(e).__name__})", flush=True)
+            if route.proxy:  # túnel caído: lo revisa el vigilante
+                route.up = False
+                _warp_check.set()
+            continue
+        except Exception as e:
+            msg = str(e)
+            st.last_error = msg[:160]
+            if _video_specific(msg):
+                # Problema de ESE vídeo (edad, privado...): no dice nada de la vía rápida
+                print(f"[musicola] {vid}: '{st.name}' no sirve para este vídeo ({msg[:100]})", flush=True)
+                break
+            st.failures += 1
+            print(f"[musicola] {vid}: '{st.name}' falló en {time.time() - t0:.1f}s ({msg[:150]})", flush=True)
+            route.visitor["exp"] = 0  # la próxima vez, identificador de visitante nuevo
+            if _is_bot_block(msg):
+                # YouTube ha marcado esta salida: no se insiste (insistir alarga el bloqueo).
+                # Mientras tanto se usa la otra ruta; la pausa crece si al volver sigue bloqueada.
+                route.blocks += 1
+                st.paused_until = time.time() + min(30 * 60 * route.blocks, 4 * 3600)
+                st.failures = 0
+                print(f"[musicola] '{st.name}' bloqueada por YouTube: en pausa "
+                      f"{int((st.paused_until - time.time()) / 60)} min", flush=True)
+                if route.proxy:
+                    _warp_rotate(route)
+            elif st.failures >= 3:
+                st.paused_until = time.time() + 30 * 60
+                st.failures = 0
+                print(f"[musicola] '{st.name}' en pausa 30 min tras 3 fallos seguidos", flush=True)
+    return await _resolve_timed(vid)  # reserva: yt-dlp (directo y por WARP)
 
 
-def _file_id(url: str) -> tuple | None:
-    """Identifica el archivo de audio de una URL de YouTube (formato, tamaño y versión)."""
-    q = parse_qs(urlsplit(url).query)
-    key = tuple((q.get(k) or [""])[0] for k in ("itag", "clen", "lmt"))
-    return key if all(key) else None
-
-
-_upgrading: dict[str, asyncio.Future] = {}
-
-
-async def _upgrade(vid: str, spec: dict) -> dict:
-    """Una canción precargada por WARP empieza a sonar de verdad: se pide por la ruta directa
-    (una petición, como cualquiera que abre un vídeo) y, si es exactamente el mismo archivo, el
-    resto del audio baja por ahí, que es más rápido. Si no se puede, se sigue con la URL del
-    túnel, que funciona igual."""
-    settled, expires = dict(spec, spec=False), None
-    direct = ROUTES["directa"]
-    if direct.api is not None and direct.up and direct.fast.available():
-        try:
-            fresh = await _try_fast(direct, vid)
-        except VideoProblem:
-            fresh = None
-        if fresh and _file_id(fresh["url"]) and _file_id(fresh["url"]) == _file_id(spec["url"]):
-            settled, expires = fresh, time.time() + URL_TTL
+async def resolve(vid: str, force: bool = False) -> dict:
+    now = time.time()
     hit = _url_cache.get(vid)
-    if hit and hit[1] is spec:  # nadie la ha renovado mientras tanto
-        _url_cache[vid] = (expires or hit[0], settled)
-    return settled
-
-
-async def _upgraded(vid: str, spec: dict) -> dict:
-    fut = _upgrading.get(vid)
-    if fut is None:
-        fut = _upgrading[vid] = asyncio.ensure_future(_upgrade(vid, spec))
-
-        def done(f, v=vid):
-            if _upgrading.get(v) is f:
-                _upgrading.pop(v, None)
-            if not f.cancelled():
-                f.exception()
-        fut.add_done_callback(done)
-    try:
-        return await asyncio.shield(fut)
-    except Exception:
-        return spec
-
-
-async def _await_resolution(fut: asyncio.Future) -> dict:
-    try:
-        return await asyncio.shield(fut)
-    except Deferred as e:
-        raise HTTPException(503, f"Precarga aplazada: {e}") from e
-    except yt_dlp.utils.DownloadError as e:
-        raise HTTPException(502, f"No se pudo obtener el audio: {e}") from e
-
-
-async def resolve(vid: str, force: bool = False, low: bool = False, avoid: str | None = None) -> dict:
-    """URL del audio de un vídeo. low=True: trabajo especulativo (precarga), ver arriba.
-    force=True: la URL guardada no ha servido; avoid: la ruta que la dio."""
-    hit = _url_cache.get(vid)
-    if hit and not force and hit[0] > time.time():
-        return hit[1] if (low or not hit[1].get("spec")) else await _upgraded(vid, hit[1])
-
-    # Si ya se está resolviendo (p. ej. por una precarga), se espera a esa misma tarea
+    if hit and not force and hit[0] > now:
+        return hit[1]
+    # Si ya se está resolviendo (p. ej. por la precarga), se espera a esa misma tarea
     # en vez de lanzar otra: en el plan gratuito la CPU es muy escasa.
     fut = _inflight.get(vid)
-    if fut is not None and not force:
-        if low or not getattr(fut, "low", False):
-            data = await _await_resolution(fut)
-            return data if (low or not data.get("spec")) else await _upgraded(vid, data)
-        # Petición real mientras hay una precarga en curso: se aprovecha si sale bien
-        try:
-            data = await asyncio.shield(fut)
-            return data if not data.get("spec") else await _upgraded(vid, data)
-        except Exception:
-            other = _inflight.get(vid)  # la precarga falló: se resuelve como petición real
-            if other is not None and other is not fut:
-                return await resolve(vid)
-
-    if low:
-        if not _spec_routes():
-            raise HTTPException(503, "Precarga aplazada: YouTube pide calma")
-        try:
-            await _spec_gate()
-        except Deferred as e:
-            raise HTTPException(503, f"Precarga aplazada: {e}") from e
-        hit = _url_cache.get(vid)  # mientras esperaba turno pudo resolverse por otro lado
-        if hit and hit[0] > time.time():
-            return hit[1]
-        if _inflight.get(vid) is not None:
-            return await _await_resolution(_inflight[vid])
-
-    fut = asyncio.ensure_future(_resolve_any(vid, low, avoid))
-    fut.low = low
-    _inflight[vid] = fut
-
-    def done(f, v=vid):
-        current = _inflight.get(v) is f
-        if current:
-            _inflight.pop(v, None)
-        if f.cancelled():
-            return
-        if f.exception() is None and current:
-            # Se guarda aquí (y no en quien espera) para que valga aunque el cliente se desconecte
-            _url_cache[v] = (time.time() + URL_TTL, f.result())
-            _trim(_url_cache, 300)
-    fut.add_done_callback(done)
-    return await _await_resolution(fut)
+    if fut is None or force:
+        fut = asyncio.ensure_future(_resolve_any(vid))
+        _inflight[vid] = fut
+        fut.add_done_callback(lambda f, v=vid: _inflight.pop(v) if _inflight.get(v) is f else None)
+    try:
+        data = await asyncio.shield(fut)
+    except yt_dlp.utils.DownloadError as e:
+        raise HTTPException(502, f"No se pudo obtener el audio: {e}") from e
+    _url_cache[vid] = (time.time() + URL_TTL, data)
+    _trim(_url_cache, 300)
+    return data
 
 
 def _trim(cache: dict, max_items: int):
@@ -936,11 +630,11 @@ EXTRACT_PARALLEL = int(os.environ.get("EXTRACT_PARALLEL", "2" if (_lim or 0) >= 
 _extract_lock = asyncio.Semaphore(EXTRACT_PARALLEL)
 
 
-async def _resolve_timed(vid: str, video_problem: bool = False) -> dict:
+async def _resolve_timed(vid: str) -> dict:
     async with _extract_lock:
         t0 = time.time()
         try:
-            return await asyncio.to_thread(_resolve_sync, vid, video_problem)
+            return await asyncio.to_thread(_resolve_sync, vid)
         finally:
             print(f"[musicola] {vid} resuelto en {time.time() - t0:.1f}s", flush=True)
 
@@ -956,7 +650,8 @@ async def lifespan(app: FastAPI):
     app.state.http = ROUTES["directa"].dl
     _direct_http = ROUTES["directa"].api
     tasks = [asyncio.create_task(_warm_up()), asyncio.create_task(_prefetch_worker())]
-    tasks += [asyncio.create_task(_warp_monitor(x)) for x in ROUTES.values() if x.proxy]
+    if "warp" in ROUTES:
+        tasks.append(asyncio.create_task(_warp_monitor()))
     if KEEP_ALIVE_URL:
         tasks.append(asyncio.create_task(_keep_alive(app.state.http)))
     yield
@@ -967,8 +662,9 @@ async def lifespan(app: FastAPI):
         await route.dl.aclose()
 
 
-async def _warp_monitor(route: Route):
-    """Comprueba que un túnel WARP funciona (cada 5 min, o cada 15 s mientras no haya conexión)."""
+async def _warp_monitor():
+    """Comprueba que el túnel WARP funciona (cada 5 min, o cada 15 s mientras no haya conexión)."""
+    route = ROUTES["warp"]
     await asyncio.sleep(3)
     while True:
         ok, ip = False, ""
@@ -980,20 +676,11 @@ async def _warp_monitor(route: Route):
         except Exception:
             pass
         if ok != route.up or (ok and ip != route.ip):
-            print(f"[musicola] {route.name}: {'conectado, IP ' + ip if ok else 'sin conexión'}", flush=True)
-        if ok and route.ip and ip != route.ip:
-            # IP nueva (identidad renovada): para YouTube es otro visitante, se levantan las pausas
-            route.fast.paused_until = 0.0
-            route.fast.blocks = route.fast.failures = 0
-            route.visitor["exp"] = 0
-            if not any(x.fast.available() for x in ROUTES.values() if x.proxy and x is not route):
-                for st in STRATEGIES:  # las de yt-dlp por WARP solo estaban bloqueadas por la IP vieja
-                    if st.warp:
-                        st.paused_until, st.blocks, st.failures = 0.0, 0, 0
+            print(f"[musicola] WARP: {'conectado, IP ' + ip if ok else 'sin conexión'}", flush=True)
         route.up, route.ip = ok, ip if ok else route.ip
-        route.check.clear()
+        _warp_check.clear()
         try:
-            await asyncio.wait_for(route.check.wait(), timeout=300 if ok else 15)
+            await asyncio.wait_for(_warp_check.wait(), timeout=300 if ok else 15)
             await asyncio.sleep(5)  # aviso de túnel caído: se da un momento a que vuelva
         except asyncio.TimeoutError:
             pass
@@ -1017,13 +704,20 @@ async def _keep_alive(client: httpx.AsyncClient):
 
 
 async def _warm_up():
-    """Al arrancar solo se prepara el identificador de visitante de la ruta directa (una visita
-    normal a la portada de YouTube), para que la primera canción no tenga que esperarlo.
-    No se pide ningún vídeo que el usuario no haya pedido."""
+    """Al arrancar, resuelve un vídeo cualquiera para que yt-dlp descargue y deje en caché
+    el reproductor de YouTube y su reto JavaScript: así la primera canción real va más rápida."""
     await asyncio.sleep(2)
-    direct = ROUTES["directa"]
-    if direct.api is not None:
-        await _visitor_data(direct)
+    if DIRECT.available():
+        try:
+            await _resolve_direct("jNQXAC9IVRw")
+            print("[musicola] vía rápida disponible: no hace falta calentar yt-dlp", flush=True)
+            return
+        except Exception as e:
+            print(f"[musicola] vía rápida no disponible al arrancar ({str(e)[:100]})", flush=True)
+    try:
+        await asyncio.to_thread(_resolve_sync, "jNQXAC9IVRw")
+    except Exception as e:
+        print(f"[musicola] calentamiento fallido: {e}", flush=True)
 
 
 app = FastAPI(title="Musicola", lifespan=lifespan)
@@ -1187,15 +881,10 @@ def _parse_range(h: str | None):
     return int(m.group(1)), (int(m.group(2)) if m.group(2) else None)
 
 
-_last_via: dict[str, str] = {}
-
-
-async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: int | None, low: bool = False):
-    """Abre la descarga desde YouTube a partir de 'start'. Si YouTube la rechaza (URL caducada, o
-    pedida con una IP y descargada con otra), se pide una URL nueva, a ser posible por otra ruta."""
-    avoid = None
-    for attempt in range(3):
-        info = await resolve(vid, force=attempt > 0, low=low, avoid=avoid)
+async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: int | None):
+    """Abre la descarga desde YouTube a partir de 'start' (reintenta una vez si la URL caducó)."""
+    for attempt in range(2):
+        info = await resolve(vid, force=attempt > 0)
         headers = dict(info["headers"])
         headers["Range"] = f"bytes={start}-{'' if end is None else end}"
         # Las URLs de YouTube solo valen para la IP que las pidió: se descarga por la misma ruta
@@ -1206,48 +895,25 @@ async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: i
         except httpx.TransportError:
             if route.proxy:
                 route.up = False
-                route.check.set()
-            avoid = route.name
-            if attempt < 2:
+                _warp_check.set()
+            if attempt == 0:
                 continue
             raise HTTPException(502, "No se pudo conectar con YouTube")
-        if up.status_code in (403, 410) and attempt < 2:
+        if up.status_code in (403, 410) and attempt == 0:
             await up.aclose()
-            # La primera vez puede ser solo una URL caducada (se pide otra por la misma ruta).
-            # Si vuelve a pasar, o si YouTube corta a mitad de canción (da el principio y rechaza
-            # el resto: lo hace con las IP que tiene marcadas), se sigue por OTRA ruta.
-            if attempt > 0 or start > 0 or route.proxy:
-                avoid = route.name
-            if up.status_code == 403:
-                route.rejected.append(time.time())
-                if len(route.rejected) == 3 and route.rejected[0] > time.time() - 600:
-                    route.rejected.clear()
-                    route.fast.paused_until = time.time() + 30 * 60
-                    route.fast.last_error = "YouTube rechaza las descargas por esta ruta"
-                    print(f"[musicola] '{route.fast.name}' en pausa 30 min: YouTube rechaza sus descargas", flush=True)
             continue
         if up.status_code >= 400:
             await up.aclose()
-            raise HTTPException(502, f"YouTube respondió {up.status_code} (ruta {route.name}, intento {attempt + 1})")
+            raise HTTPException(502, f"YouTube respondió {up.status_code}")
         total = None
         cr = up.headers.get("content-range", "")
         if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
             total = int(cr.rsplit("/", 1)[1])
         elif up.status_code == 200 and up.headers.get("content-length", "").isdigit():
             total = int(up.headers["content-length"])
-        old = AUDIO.meta.get(vid)
-        if start > 0 and total and old and old["total"] != total and attempt < 2:
-            # La otra ruta ha dado otra versión del archivo: no se puede empalmar con lo ya enviado
-            await up.aclose()
-            avoid = route.name
-            continue
-        if total and old and old["total"] != total and vid not in AUDIO.writing:
-            # YouTube ha servido otro archivo (otro formato o versión): lo guardado ya no encaja
-            AUDIO.forget(vid)
         AUDIO.remember(vid, total, info["mime"])
-        _last_via[vid] = f"{route.name}{' (2º intento)' if attempt else ''}"
         return up, info, total
-    raise HTTPException(502, f"No se pudo abrir el audio (último intento por {avoid or 'directa'})")
+    raise HTTPException(502, "No se pudo abrir el audio")
 
 
 async def _relay(up: httpx.Response, vid: str, offset: int, limit: int | None):
@@ -1446,9 +1112,6 @@ def _traced(gen, entry: dict, t0: float):
                     entry["primer_byte_ms"] = round((time.time() - t0) * 1000)
                 n += len(chunk)
                 yield chunk
-        except BaseException as e:
-            entry["error"] = (getattr(e, "detail", None) or str(e) or type(e).__name__)[:160]
-            raise
         finally:
             entry["kb_enviados"] = n // 1024
             entry["total_ms"] = round((time.time() - t0) * 1000)
@@ -1456,20 +1119,9 @@ def _traced(gen, entry: dict, t0: float):
 
 
 @app.get("/api/stream/{vid}")
-async def stream(vid: str, request: Request, pre: int = 0):
-    """pre=1: el navegador se adelanta y pide el principio de una canción que aún no suena."""
+async def stream(vid: str, request: Request):
     if not ID_RE.match(vid):
         raise HTTPException(400, "ID no válido")
-    try:
-        return await _stream(vid, request, pre)
-    except HTTPException as e:
-        if _debug_server and _debug_server[0].get("video") == vid and "origen" not in _debug_server[0]:
-            _debug_server[0]["error"] = str(e.detail)[:160]
-        raise
-
-
-async def _stream(vid: str, request: Request, pre: int = 0):
-    low = bool(pre)
     client: httpx.AsyncClient = request.app.state.http
     start, end = _parse_range(request.headers.get("range"))
     t0 = time.time()
@@ -1486,16 +1138,13 @@ async def _stream(vid: str, request: Request, pre: int = 0):
         # primer trozo, sin esperar a los 256 KB enteros: el resto se envía según llega.
         task = None
         if vid not in AUDIO.writing:
-            task = asyncio.create_task(_prefetch_audio(vid, low))
+            task = asyncio.create_task(_prefetch_audio(vid))
         for _ in range(300):  # hasta 15 s
             if AUDIO.have(vid) > start or (task and task.done()):
                 break
             if not task and vid not in AUDIO.writing:
                 break
             await asyncio.sleep(0.02)
-        if low and AUDIO.have(vid) <= start:
-            # Era solo una precarga y ahora no conviene (o no se ha podido): sin insistir
-            raise HTTPException(503, "Precarga aplazada")
 
     meta = AUDIO.info(vid)
     have = AUDIO.have(vid)
@@ -1522,62 +1171,55 @@ async def _stream(vid: str, request: Request, pre: int = 0):
                 await asyncio.sleep(0.02)
             from_file_end = pos
             if from_file_end <= last:  # falta el resto: se pide a YouTube desde donde acaba lo guardado
-                up, _, _ = await _open_upstream(client, vid, from_file_end, last, low)
+                up, _, _ = await _open_upstream(client, vid, from_file_end, last)
                 async for chunk in _relay(up, vid, from_file_end, last - from_file_end + 1):
                     yield chunk
 
         entry["origen"] = "almacén" + (" + YouTube" if have <= last else "")
-        entry["ruta"] = _last_via.get(vid, "")
         entry["espera_ms"] = round((time.time() - t0) * 1000)
         return StreamingResponse(_traced(body(), entry, t0), status_code=206, media_type=meta["mime"], headers=headers)
 
     # 2) Nada guardado en ese punto: directo de YouTube (guardando si continúa lo que ya hay)
-    up, info, total = await _open_upstream(client, vid, start, end, low)
+    up, info, total = await _open_upstream(client, vid, start, end)
     out_headers = {k: up.headers[k] for k in PASS_HEADERS if k in up.headers}
     out_headers.setdefault("accept-ranges", "bytes")
     out_headers["cache-control"] = "no-store"
     entry["origen"] = "YouTube"
-    entry["ruta"] = _last_via.get(vid, "")
     entry["espera_ms"] = round((time.time() - t0) * 1000)
     return StreamingResponse(_traced(_relay(up, vid, start, None), entry, t0), status_code=up.status_code,
                              media_type=info["mime"], headers=out_headers)
 
 
-async def _prefetch_audio(vid: str, low: bool = False):
+async def _prefetch_audio(vid: str):
     """Guarda en el servidor los primeros segundos de audio de una canción."""
     if not AUDIO.enabled or AUDIO.have(vid) >= PREFETCH_BYTES or vid in AUDIO.writing:
         return
     try:
         have = AUDIO.have(vid)
-        up, _, _ = await _open_upstream(app.state.http, vid, have, PREFETCH_BYTES - 1, low)
+        up, _, _ = await _open_upstream(app.state.http, vid, have, PREFETCH_BYTES - 1)
         async for _ in _relay(up, vid, have, PREFETCH_BYTES - have):
             pass
-    except HTTPException as e:
-        if e.status_code != 503:  # 503 = precarga aplazada a propósito, no es un fallo
-            print(f"[musicola] precarga de audio de {vid} falló: {str(e.detail)[:120]}", flush=True)
     except Exception as e:
         print(f"[musicola] precarga de audio de {vid} falló: {str(e)[:120]}", flush=True)
 
 
 @app.get("/api/prefetch/{vid}")
-async def prefetch(vid: str, audio: int = 0, pre: int = 0):
-    """Prepara una canción por adelantado. Sin pre: el usuario la está tocando (petición real).
-    Con pre=1: "por si acaso" (la que quedó puesta al abrir la web): trabajo especulativo."""
+async def prefetch(vid: str, audio: int = 0):
+    """Resuelve la URL del audio por adelantado (para que la siguiente canción empiece al instante)."""
     if not ID_RE.match(vid):
         raise HTTPException(400, "ID no válido")
-    low = bool(pre) or not audio
+    # La precarga nunca compite con lo que el usuario está escuchando:
+    # si ya hay una extracción en marcha (o ya está en caché), no hace nada.
+    busy = _extract_lock.locked() and not DIRECT.available()  # la vía rápida apenas consume
+    if busy:
+        return {"ok": True, "skipped": True}
     if audio:  # además de la URL, los primeros segundos de audio
-        if low and not _spec_routes():
-            return {"ok": True, "skipped": True}
-        if not any(x.up and x.fast.available() for x in ROUTES.values()):
-            # Sin vía rápida solo queda yt-dlp, que es caro: se deja para cuando se pulse de verdad
-            return {"ok": True, "skipped": True}
-        asyncio.create_task(_prefetch_audio(vid, low))
+        asyncio.create_task(_prefetch_audio(vid))
         return {"ok": True, "audio": True}
     hit = _url_cache.get(vid)
     if (hit and hit[0] > time.time()) or vid in _inflight:
         return {"ok": True, "skipped": True}
-    asyncio.create_task(_safe_resolve(vid, low=True))
+    asyncio.create_task(_safe_resolve(vid))
     return {"ok": True}
 
 
@@ -1598,26 +1240,27 @@ def _enqueue_prefetch(ids: list[str]):
 
 
 def _youtube_blocking() -> bool:
-    """¿YouTube nos está pidiendo "demostrar que no somos un bot" por todas las salidas?"""
-    fasts = [x.fast for x in ROUTES.values() if x.up]
-    return (bool(fasts) and not any(st.available() for st in fasts)
-            and any(_is_bot_block(st.last_error) for st in fasts))
+    """¿YouTube nos está pidiendo "demostrar que no somos un bot"? Entonces no hay que insistir."""
+    fast = [r.fast for r in ROUTES.values()]
+    errs = [st.last_error.lower() for st in [*fast, *STRATEGIES] if st.last_error]
+    vias_ok = any(r.up and r.fast.available() for r in ROUTES.values()) or any(st.available() for st in STRATEGIES)
+    return (not vias_ok) and any("bot" in e for e in errs)
 
 
 async def _prefetch_worker():
     while True:
         await _pending_event.wait()
         while _pending:
-            if not _spec_routes() or _spec_count() >= _spec_budget():
-                # No es momento de precargar (YouTube desconfía o ya se ha precargado mucho
-                # esta hora): se descarta la cola en vez de insistir
+            if _youtube_blocking():
+                # YouTube nos ha bloqueado: se descartan las precargas para no empeorarlo
                 _pending.clear()
                 break
             vid = _pending.pop(0)
             if AUDIO.have(vid) >= PREFETCH_BYTES or vid in AUDIO.writing:
                 continue
-            await _prefetch_audio(vid, low=True)  # el ritmo lo marca _spec_gate
-            await asyncio.sleep(0.1)
+            await _prefetch_audio(vid)
+            # Ritmo prudente: muchas peticiones seguidas desde una IP hacen que YouTube nos tome por bot
+            await asyncio.sleep(1.0)
         _pending_event.clear()
 
 
@@ -1628,9 +1271,9 @@ async def prefetch_many(ids: str = Query(..., max_length=2000)):
     return {"ok": True, "pendientes": len(_pending)}
 
 
-async def _safe_resolve(vid: str, low: bool = False):
+async def _safe_resolve(vid: str):
     try:
-        await resolve(vid, low=low)
+        await resolve(vid)
     except Exception:
         pass
 
@@ -1677,8 +1320,8 @@ async def upload_cookies(request: Request):
         raise HTTPException(400, "Eso no parece un cookies.txt de YouTube")
     _set_cookies(text)
     _url_cache.clear()
-    for st in _all_strategies():
-        st.failures, st.blocks, st.paused_until = 0, 0, 0.0
+    for st in [DIRECT, *STRATEGIES, FALLBACK]:
+        st.failures, st.paused_until = 0, 0.0
     return {"ok": True, "persistente": PERSISTENT}
 
 
@@ -1716,21 +1359,17 @@ async def healthz(request: Request):
     return {
         "generador_tokens": pot,
         "ok": True,
-        "estado": (f"YouTube limita todas las salidas; se reintenta solo en unos {_retry_minutes()} min"
-                   if _youtube_blocking() else "normal"),
         "cookies": bool(COOKIE_FILE),
         "disco_permanente": PERSISTENT,
         "estrategias": {
             st.name: ("activa" if st.available() else "en pausa" if st.enabled else "desactivada")
             + f" ({st.ok} OK" + (f", media {st.total_s / st.ok:.1f}s" if st.ok else "") + ")"
-            for st in _all_strategies()
+            for st in [*(r.fast for r in ROUTES.values()), *STRATEGIES, FALLBACK]
         },
-        "ultimos_errores": {st.name: st.last_error for st in _all_strategies() if st.last_error},
-        "warp": {x.name: (f"conectado (IP {x.ip})" if x.up else "sin conexión")
-                 for x in ROUTES.values() if x.proxy} or "desactivado",
-        "precargas_ultima_hora": f"{_spec_count()} de {_spec_budget()}",
-        "clientes": [f"{c['key']} {c['version']}" for c in DIRECT_CLIENTS],
-        "yt_dlp": yt_dlp.version.__version__,
+        "ultimos_errores": {st.name: st.last_error
+                            for st in [*(r.fast for r in ROUTES.values()), *STRATEGIES, FALLBACK] if st.last_error},
+        "warp": ("desactivado" if "warp" not in ROUTES else
+                 f"conectado (IP {ROUTES['warp'].ip})" if ROUTES["warp"].up else "sin conexión"),
         "precargas_pendientes": len(_pending),
         "memoria_mb": _mem_mb(),
         "audio_guardado": f"{len(AUDIO.meta)} canciones, {AUDIO.size() // 1048576} MB de {AUDIO.max // 1048576} MB"
@@ -1761,80 +1400,27 @@ _diag_cache = {"t": 0.0, "data": None}
 
 @app.get("/diag/rutas")
 async def diag_rutas(v: str = "jNQXAC9IVRw"):
-    """Prueba cada ruta de salida de principio a fin: pedir una canción a YouTube y bajar
-    medio MB de su audio (con la velocidad a la que llega)."""
+    """Prueba cada ruta de salida de principio a fin: pedir una canción a YouTube y bajar su primer KB."""
     if not ID_RE.match(v):
         raise HTTPException(400, "ID no válido")
     if _diag_cache["data"] and time.time() - _diag_cache["t"] < 60:
         return _diag_cache["data"]
     out = {}
     for route in ROUTES.values():
-        st = route.fast
-        if not route.proxy and route.api is not None:
-            try:  # la IP pública del servidor (no es una petición a YouTube)
-                tr = await route.api.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=8)
-                m = re.search(r"^ip=(\S+)", tr.text, re.M)
-                route.ip = m.group(1) if m else route.ip
-            except Exception:
-                pass
-        res = {"conectada": route.up, "ip": route.ip or None,
-               "estado": "activa" if st.available() else
-               f"en pausa {int((st.paused_until - time.time()) / 60) + 1} min (YouTube la bloqueó)"}
+        res = {"conectada": route.up, "ip": route.ip or None}
         if route.up and route.api is not None:
             t0 = time.time()
             try:
                 info = await _resolve_direct(v, route)
                 res["youtube"] = f"OK en {time.time() - t0:.1f}s"
-                res["cliente"] = info.get("cliente")
-                # La IP con la que YouTube nos ha visto: el audio debe salir con esa misma
-                res["ip_que_ve_youtube"] = (parse_qs(urlsplit(info["url"]).query).get("ip") or [None])[0]
                 t1 = time.time()
-                resp = await route.dl.get(info["url"], headers={**info["headers"], "Range": "bytes=0-524287"})
-                secs = max(time.time() - t1, 0.001)
-                res["audio"] = (f"OK: {len(resp.content) // 1024} KB en {secs:.2f}s ({len(resp.content) / 1024 / secs:.0f} KB/s)"
-                                if resp.status_code in (200, 206) and resp.content else f"error {resp.status_code}")
+                r = await route.dl.get(info["url"], headers={**info["headers"], "Range": "bytes=0-1023"})
+                res["audio"] = (f"OK en {time.time() - t1:.1f}s" if r.status_code in (200, 206) and r.content
+                                else f"error {r.status_code}")
             except Exception as e:
                 res["youtube"] = f"falló: {str(e)[:140] or type(e).__name__}"
         out[route.name] = res
-    out["precargas"] = {"ultima_hora": _spec_count(), "tope": _spec_budget(),
-                        "salen_por": [x.name for x in _spec_routes()] or "ninguna (en espera)"}
     _diag_cache.update(t=time.time(), data=out)
-    return out
-
-
-@app.get("/diag/continuar")
-async def diag_continuar(v: str = "kJQP7kiw5Fk"):
-    """Hace lo mismo que el navegador al empezar una canción: pedir la URL como reproducción real,
-    bajar el principio y luego seguir desde el medio MB. Dice qué ruta y qué responde YouTube."""
-    if not ID_RE.match(v):
-        raise HTTPException(400, "ID no válido")
-    out = {}
-    try:
-        info = await resolve(v)
-    except HTTPException as e:
-        return {"resolver": f"falló: {e.detail}"}
-    q = parse_qs(urlsplit(info["url"]).query)
-    out["resolver"] = {"via": info.get("via"), "cliente": info.get("cliente"), "spec": info.get("spec"),
-                       "itag": (q.get("itag") or [None])[0], "clen": (q.get("clen") or [None])[0],
-                       "ip_en_url": (q.get("ip") or [None])[0], "mime": info.get("mime"),
-                       "cabeceras": list((info.get("headers") or {}).keys())}
-    route = ROUTES.get(info.get("via") or "directa") or ROUTES["directa"]
-    for name, rng in (("principio", "bytes=0-262143"), ("continuacion", "bytes=524288-786431"),
-                      ("hasta_el_final", "bytes=524288-")):
-        t0 = time.time()
-        try:
-            async with route.dl.stream("GET", info["url"], headers={**info["headers"], "Range": rng}) as r:
-                got = 0
-                async for chunk in r.aiter_bytes():
-                    got += len(chunk)
-                    if got >= 262144:
-                        break
-                out[name] = f"{r.status_code} · {got // 1024} KB en {time.time() - t0:.2f}s · {r.headers.get('content-range', '')}"
-        except Exception as e:
-            out[name] = f"falló: {type(e).__name__}: {str(e)[:120]}"
-    # y por la API de la web, como lo pide Chrome
-    store = AUDIO.have(v)
-    out["almacen_kb"] = store // 1024
     return out
 
 
