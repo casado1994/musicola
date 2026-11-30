@@ -370,13 +370,18 @@ def _ytdlp_clients() -> dict[str, dict]:
 
 
 def _load_clients() -> list[dict]:
+    """Clientes para la vía rápida. Se usan los ya probados aquí (visionos y, de reserva,
+    android_vr) con los datos al día de yt-dlp. Solo si yt-dlp retira el que no necesita token
+    (señal de que YouTube lo ha cerrado) se cogen en su lugar los que yt-dlp ofrezca del mismo tipo."""
     try:
         found = _ytdlp_clients()
-        simple = [c for c in found.values() if c["simple"]]
-        known = {"visionos": 0, "android_vr": 1}
-        # Primero los que no piden token para el audio; entre ellos, los ya probados aquí
-        chosen = sorted((c for c in simple if not c["token"]), key=lambda c: (known.get(c["key"], 9), -c["prio"]))[:3]
-        chosen += [c for c in simple if c["token"] and c["key"] in known]
+        simple = {k: c for k, c in found.items() if c["simple"]}
+        chosen = [simple[k] for k in ("visionos",) if k in simple and not simple[k]["token"]]
+        if not chosen:
+            chosen = sorted((c for k, c in simple.items() if not c["token"] and k != "android_vr"),
+                            key=lambda c: -c["prio"])[:2]
+        if "android_vr" in simple:
+            chosen.append(simple["android_vr"])
         if chosen:
             return chosen
     except Exception as e:
