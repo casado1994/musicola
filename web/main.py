@@ -391,6 +391,7 @@ class Route:
         self.up = proxy is None  # WARP: lo confirma _warp_monitor
         self.ip = ""
         self.last_rotate = 0.0
+        self.rejected: deque[float] = deque(maxlen=3)  # descargas que YouTube rechazó (403) por esta ruta
         self.check = asyncio.Event()  # despierta al vigilante del túnel
 
 
@@ -758,9 +759,10 @@ async def _spec_gate():
         _spec_times.append(_spec_last)
 
 
-async def _resolve_any(vid: str, low: bool = False) -> dict:
+async def _resolve_any(vid: str, low: bool = False, avoid: str | None = None) -> dict:
+    """avoid: ruta que acaba de dar una URL que YouTube rechazó al descargar; se deja para el final."""
     if low:
-        for route in _spec_routes():
+        for route in sorted(_spec_routes(), key=lambda x: x.name == avoid):
             if route.api is None:
                 continue
             try:
@@ -773,7 +775,7 @@ async def _resolve_any(vid: str, low: bool = False) -> dict:
         raise Deferred("precarga no disponible ahora")
     # Petición real del usuario: primero la ruta directa y, si YouTube la bloquea, los túneles
     # en la misma petición (el usuario no nota nada).
-    for route in list(ROUTES.values()):
+    for route in sorted(ROUTES.values(), key=lambda x: x.name == avoid):
         if not (route.up and route.api is not None and route.fast.available()):
             continue
         try:
@@ -841,8 +843,9 @@ async def _await_resolution(fut: asyncio.Future) -> dict:
         raise HTTPException(502, f"No se pudo obtener el audio: {e}") from e
 
 
-async def resolve(vid: str, force: bool = False, low: bool = False) -> dict:
-    """URL del audio de un vídeo. low=True: trabajo especulativo (precarga), ver arriba."""
+async def resolve(vid: str, force: bool = False, low: bool = False, avoid: str | None = None) -> dict:
+    """URL del audio de un vídeo. low=True: trabajo especulativo (precarga), ver arriba.
+    force=True: la URL guardada no ha servido; avoid: la ruta que la dio."""
     hit = _url_cache.get(vid)
     if hit and not force and hit[0] > time.time():
         return hit[1] if (low or not hit[1].get("spec")) else await _upgraded(vid, hit[1])
@@ -876,7 +879,7 @@ async def resolve(vid: str, force: bool = False, low: bool = False) -> dict:
         if _inflight.get(vid) is not None:
             return await _await_resolution(_inflight[vid])
 
-    fut = asyncio.ensure_future(_resolve_any(vid, low))
+    fut = asyncio.ensure_future(_resolve_any(vid, low, avoid))
     fut.low = low
     _inflight[vid] = fut
 
@@ -1172,9 +1175,11 @@ def _parse_range(h: str | None):
 
 
 async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: int | None, low: bool = False):
-    """Abre la descarga desde YouTube a partir de 'start' (reintenta una vez si la URL caducó)."""
-    for attempt in range(2):
-        info = await resolve(vid, force=attempt > 0, low=low)
+    """Abre la descarga desde YouTube a partir de 'start'. Si YouTube la rechaza (URL caducada, o
+    pedida con una IP y descargada con otra), se pide una URL nueva, a ser posible por otra ruta."""
+    avoid = None
+    for attempt in range(3):
+        info = await resolve(vid, force=attempt > 0, low=low, avoid=avoid)
         headers = dict(info["headers"])
         headers["Range"] = f"bytes={start}-{'' if end is None else end}"
         # Las URLs de YouTube solo valen para la IP que las pidió: se descarga por la misma ruta
@@ -1186,11 +1191,22 @@ async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: i
             if route.proxy:
                 route.up = False
                 route.check.set()
-            if attempt == 0:
+            avoid = route.name if route.proxy else None
+            if attempt < 2:
                 continue
             raise HTTPException(502, "No se pudo conectar con YouTube")
-        if up.status_code in (403, 410) and attempt == 0:
+        if up.status_code in (403, 410) and attempt < 2:
             await up.aclose()
+            avoid = route.name if route.proxy else None  # en la directa suele ser solo una URL caducada
+            if route.proxy and up.status_code == 403:
+                # Un túnel puede salir con una IP distinta en cada conexión; si pasa a menudo,
+                # esa ruta no sirve para descargar y se aparta un rato.
+                route.rejected.append(time.time())
+                if len(route.rejected) == 3 and route.rejected[0] > time.time() - 600:
+                    route.rejected.clear()
+                    route.fast.paused_until = time.time() + 30 * 60
+                    route.fast.last_error = "YouTube rechaza las descargas por esta ruta (la IP de salida cambia)"
+                    print(f"[musicola] '{route.fast.name}' en pausa 30 min: YouTube rechaza sus descargas", flush=True)
             continue
         if up.status_code >= 400:
             await up.aclose()

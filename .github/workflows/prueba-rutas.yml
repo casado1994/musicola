@@ -29,7 +29,7 @@ jobs:
         run: |
           docker run -d --name mprueba -p 8000:8000 musicola-prueba
           for i in $(seq 1 60); do curl -fsS localhost:8000/healthz >/dev/null 2>&1 && break; sleep 2; done
-          for i in $(seq 1 60); do
+          for i in $(seq 1 110); do
             h=$(curl -fsS localhost:8000/healthz)
             echo "$h" | grep -q '"warp6":"conectado' && echo "$h" | grep -q '"warp4":"conectado' && break
             sleep 5

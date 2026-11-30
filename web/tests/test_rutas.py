@@ -167,6 +167,24 @@ async def run():
     main.asyncio.sleep = real_sleep
     ok(r6.fast.available() and r6.ip == "2a09::2" and r6.fast.blocks == 0, "pausa levantada con la IP nueva")
 
+    print("15) YouTube rechaza la descarga (403) por un túnel -> URL nueva por otra ruta; si se repite, el túnel se aparta")
+    reset(); behaviour["directa"] = bot
+    class Resp:
+        def __init__(self, code): self.status_code = code; self.headers = {"content-range": "bytes 0-9/1000"}
+        async def aclose(self): pass
+    class Dl:
+        def __init__(self, code): self.code = code; self.n = 0
+        def build_request(self, *a, **k): return None
+        async def send(self, *a, **k): self.n += 1; return Resp(self.code)
+    main.ROUTES["directa"].dl = Dl(206); main.ROUTES["warp6"].dl = Dl(403); main.ROUTES["warp4"].dl = Dl(206)
+    up, info, total = await main._open_upstream(None, "QQQQQQQQQQQ", 0, 9)
+    ok(info["via"] == "warp4" and main.ROUTES["warp6"].dl.n == 1, "tras el 403 de warp6 se descarga por warp4")
+    for v in ("RRRRRRRRRRR", "SSSSSSSSSSS"):
+        await main._open_upstream(None, v, 0, 9)
+    ok(not main.ROUTES["warp6"].fast.available(), "al tercer rechazo seguido, warp6 se aparta 30 min")
+    calls.clear(); up, info, total = await main._open_upstream(None, "TTTTTTTTTTT", 0, 9)
+    ok(info["via"] == "warp4" and all(c[0] != "warp6" for c in calls), "y ya ni se intenta por ahí")
+
     print("\nRESULTADO:", "TODO BIEN" if not failures else f"{len(failures)} FALLOS: {failures}")
 
 asyncio.run(run())
