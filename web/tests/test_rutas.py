@@ -202,6 +202,20 @@ async def run():
     calls.clear(); up, info, total = await main._open_upstream(None, "TTTTTTTTTTT", 0, 9)
     ok(info["via"] == "warp4" and all(c[0] != "warp6" for c in calls), "y ya ni se intenta por ahí")
 
+    print("16) YouTube da el principio por la directa y rechaza el resto -> se sigue por un túnel")
+    reset()
+    class Dl2:
+        def __init__(self): self.n = 0
+        def build_request(self, *a, **k): return k.get("headers", {}).get("Range")
+        async def send(self, rng, **k):
+            self.n += 1
+            return Resp(206 if rng.startswith("bytes=0-") else 403)
+    main.ROUTES["directa"].dl = Dl2(); main.ROUTES["warp6"].dl = Dl(206); main.ROUTES["warp4"].dl = Dl(206)
+    up, info, total = await main._open_upstream(None, "UUUUUUUUUUU", 0, 9)
+    ok(info["via"] == "directa", "el principio sale por la directa")
+    up, info, total = await main._open_upstream(None, "UUUUUUUUUUU", 524288, None)
+    ok(info["via"].startswith("warp") and main.ROUTES["directa"].dl.n == 2, f"el resto sigue por {info['via']} tras un solo rechazo")
+
     print("\nRESULTADO:", "TODO BIEN" if not failures else f"{len(failures)} FALLOS: {failures}")
 
 asyncio.run(run())

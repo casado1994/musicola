@@ -427,7 +427,7 @@ function mseFail(s, why, server = false) {
   mseStop();
   if (server) {
     // No es cosa del motor: el servidor no ha podido dar la canción (p. ej. YouTube lo limita)
-    if (t && t.id === s.id) playbackTrouble(t);
+    if (t && t.id === s.id) playbackTrouble(t, pos);
     return;
   }
   if (s.local) Offline.remove(s.id);  // la copia guardada no servía: se vuelve a pedir
@@ -629,7 +629,9 @@ audio.addEventListener("loadedmetadata", () => {
   $("#seek").max = Math.floor(audio.duration || 0);
   $("#t-dur").textContent = fmt(audio.duration);
 });
+let lastPos = 0;
 audio.addEventListener("timeupdate", () => {
+  if (audio.currentTime > 0) lastPos = audio.currentTime;
   if (!IS_TOUCH && !mse && !localUrl && audio.currentTime > 20 && current() && (audio.getAttribute("src") || "").includes("/api/stream/")) saveLocal(current());
   if (!seeking) $("#seek").value = Math.floor(audio.currentTime);
   $("#t-cur").textContent = fmt(audio.currentTime);
@@ -639,6 +641,7 @@ audio.addEventListener("timeupdate", () => {
 });
 let errorStreak = 0;
 audio.addEventListener("playing", () => { errorStreak = 0; setStatus(""); if (mse) mseFails = 0; });
+audio.addEventListener("loadstart", () => { lastPos = 0; });
 audio.addEventListener("durationchange", () => {
   if (!isFinite(audio.duration)) return;
   $("#seek").max = Math.floor(audio.duration || 0);
@@ -653,10 +656,22 @@ audio.addEventListener("error", async () => {
   if (localUrl && audio.getAttribute("src") === localUrl) { await Offline.remove(t.id); playIndex(state.index); return; }
   // Si falló con HLS, se reintenta al momento de la forma normal
   if (USE_HLS && !hlsFailed.has(t.id) && (audio.getAttribute("src") || "").includes("/api/hls/")) { hlsFailed.add(t.id); playIndex(state.index); return; }
-  playbackTrouble(t);
+  playbackTrouble(t, audio.currentTime || lastPos);
 });
 // El servidor no ha podido dar una canción: se averigua el motivo y, sobre todo, que no pare la música
-async function playbackTrouble(t) {
+const resumed = new Map(); // id -> veces que se ha reanudado tras un corte
+async function playbackTrouble(t, pos = 0) {
+  // Corte a mitad (o al poco de empezar): se reanuda la misma canción desde donde iba. El
+  // servidor, mientras tanto, sigue por otra salida si YouTube le cortó la suya.
+  if ((resumed.get(t.id) || 0) < 2) {
+    resumed.set(t.id, (resumed.get(t.id) || 0) + 1);
+    setTimeout(() => {
+      if (!current() || current().id !== t.id) return;
+      playIndex(state.index);
+      if (pos > 1) audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = pos; } catch {} }, { once: true });
+    }, 600);
+    return;
+  }
   setLoading(false);
   let why = "";
   try {

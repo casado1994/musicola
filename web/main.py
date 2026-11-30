@@ -1207,21 +1207,23 @@ async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: i
             if route.proxy:
                 route.up = False
                 route.check.set()
-            avoid = route.name if route.proxy else None
+            avoid = route.name
             if attempt < 2:
                 continue
             raise HTTPException(502, "No se pudo conectar con YouTube")
         if up.status_code in (403, 410) and attempt < 2:
             await up.aclose()
-            avoid = route.name if route.proxy else None  # en la directa suele ser solo una URL caducada
-            if route.proxy and up.status_code == 403:
-                # Un túnel puede salir con una IP distinta en cada conexión; si pasa a menudo,
-                # esa ruta no sirve para descargar y se aparta un rato.
+            # La primera vez puede ser solo una URL caducada (se pide otra por la misma ruta).
+            # Si vuelve a pasar, o si YouTube corta a mitad de canción (da el principio y rechaza
+            # el resto: lo hace con las IP que tiene marcadas), se sigue por OTRA ruta.
+            if attempt > 0 or start > 0 or route.proxy:
+                avoid = route.name
+            if up.status_code == 403:
                 route.rejected.append(time.time())
                 if len(route.rejected) == 3 and route.rejected[0] > time.time() - 600:
                     route.rejected.clear()
                     route.fast.paused_until = time.time() + 30 * 60
-                    route.fast.last_error = "YouTube rechaza las descargas por esta ruta (la IP de salida cambia)"
+                    route.fast.last_error = "YouTube rechaza las descargas por esta ruta"
                     print(f"[musicola] '{route.fast.name}' en pausa 30 min: YouTube rechaza sus descargas", flush=True)
             continue
         if up.status_code >= 400:
@@ -1234,6 +1236,11 @@ async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: i
         elif up.status_code == 200 and up.headers.get("content-length", "").isdigit():
             total = int(up.headers["content-length"])
         old = AUDIO.meta.get(vid)
+        if start > 0 and total and old and old["total"] != total and attempt < 2:
+            # La otra ruta ha dado otra versión del archivo: no se puede empalmar con lo ya enviado
+            await up.aclose()
+            avoid = route.name
+            continue
         if total and old and old["total"] != total and vid not in AUDIO.writing:
             # YouTube ha servido otro archivo (otro formato o versión): lo guardado ya no encaja
             AUDIO.forget(vid)
