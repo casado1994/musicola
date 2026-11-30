@@ -1639,8 +1639,8 @@ async def upload_cookies(request: Request):
         raise HTTPException(400, "Eso no parece un cookies.txt de YouTube")
     _set_cookies(text)
     _url_cache.clear()
-    for st in [DIRECT, *STRATEGIES, FALLBACK]:
-        st.failures, st.paused_until = 0, 0.0
+    for st in _all_strategies():
+        st.failures, st.blocks, st.paused_until = 0, 0, 0.0
     return {"ok": True, "persistente": PERSISTENT}
 
 
