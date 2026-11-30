@@ -45,7 +45,7 @@ async function verBiblioteca() {
   const el = document.getElementById("lib");
   if (!b) { el.textContent = "Este navegador no deja guardar canciones (¿navegación privada?)."; return; }
   const mb = b.items.reduce((n, m) => n + m.bytes, 0) / 1048576;
-  el.textContent = b.items.length ? `${b.items.length} canciones, ${mb.toFixed(0)} MB (tope: 600 MB; al llenarse se borran las que hace más tiempo que no suenan).`
+  el.textContent = b.items.length ? `${b.items.length} ${b.items.length === 1 ? "canción" : "canciones"}, ${mb.toFixed(0)} MB (tope: 600 MB; al llenarse se borran las que hace más tiempo que no suenan).`
     : "Todavía ninguna. Se guardan solas las canciones que escuchas.";
   document.getElementById("libdel").style.display = b.items.length ? "" : "none";
   b.db.close();

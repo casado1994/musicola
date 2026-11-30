@@ -263,14 +263,22 @@ const heads = new Map(); // id -> {p: Promise<{buf, total, mime}>, low, done}
 let headPause = 0;       // el servidor ha pedido calma: hasta cuándo no se precarga
 function fetchHead(id, low) {
   return (async () => {
-    const r = await fetch(withToken(`/api/stream/${id}${low ? "?pre=1" : ""}`), { headers: { Range: `bytes=0-${MSE_HEAD - 1}` } });
+    let r, buf;
+    try {
+      r = await fetch(withToken(`/api/stream/${id}${low ? "?pre=1" : ""}`), { headers: { Range: `bytes=0-${MSE_HEAD - 1}` } });
+      if (r.ok) buf = await r.arrayBuffer();
+    } catch (e) {
+      // Sin red o sin servidor: no es un fallo del motor de reproducción
+      const err = new Error("sin conexión con el servidor");
+      err.server = true;
+      throw err;
+    }
     if (!r.ok) {
       const e = new Error(`error ${r.status}`);
       e.server = true; e.deferred = r.status === 503;
       throw e;
     }
     const cr = r.headers.get("content-range") || "";
-    const buf = await r.arrayBuffer();
     const total = cr.includes("/") && /^\d+$/.test(cr.split("/")[1]) ? +cr.split("/")[1]
       : (r.status === 200 ? buf.byteLength : 0);
     return { buf, total, mime: (r.headers.get("content-type") || "").split(";")[0].trim() };
@@ -479,7 +487,7 @@ function localStart(t) {
     audio.disableRemotePlayback = false;
     if (rec) { localUrl = URL.createObjectURL(new Blob([rec.buf], { type: rec.mime })); audio.src = localUrl; }
     else audio.src = audioUrl(t.id);
-    audio.play().catch(() => {});
+    audio.play().catch((e) => { if (e && e.name === "NotAllowedError") setLoading(false); });
   });
 }
 // En escritorio, lo que suena desde el servidor se guarda en el dispositivo cuando ya llevas un
