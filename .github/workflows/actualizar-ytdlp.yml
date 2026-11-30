@@ -1,0 +1,48 @@
+name: Actualizar yt-dlp
+
+# YouTube cambia cosas cada pocas semanas y yt-dlp publica la corrección enseguida.
+# Cada noche se mira si hay versión nueva; si la hay, se prueba, se anota en requirements.txt
+# y se sube: el servidor se reconstruye solo con ella (y con sus datos de cliente al día).
+on:
+  schedule:
+    - cron: "17 3 * * *"   # 03:17 UTC: de madrugada en España
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: ¿Hay versión nueva?
+        id: ver
+        run: |
+          nueva=$(curl -fsS https://pypi.org/pypi/yt-dlp/json | python3 -c "import sys, json; print(json.load(sys.stdin)['info']['version'])")
+          actual=$(grep -oP 'yt-dlp\[default\]>=\K[0-9.]+' web/requirements.txt)
+          echo "actual=$actual nueva=$nueva"
+          echo "nueva=$nueva" >> "$GITHUB_OUTPUT"
+          if [ -n "$nueva" ] && [ "$nueva" != "$actual" ]; then echo "cambia=si" >> "$GITHUB_OUTPUT"; fi
+      - name: Probar con la versión nueva
+        if: steps.ver.outputs.cambia == 'si'
+        run: |
+          set -o pipefail
+          sed -i "s/^yt-dlp\[default\]>=.*/yt-dlp[default]>=${{ steps.ver.outputs.nueva }}/" web/requirements.txt
+          pip install -q -r web/requirements.txt
+          python web/tests/test_rutas.py 2>&1 | grep -v '^\[musicola\]'
+      - name: Subir el cambio (el servidor se reconstruye solo)
+        if: steps.ver.outputs.cambia == 'si'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "Actualizar yt-dlp a ${{ steps.ver.outputs.nueva }}"
+          git push
+          # Los cambios subidos por un workflow no lanzan otros workflows: la imagen se pide a mano
+          gh workflow run web-image.yml --ref main || true
