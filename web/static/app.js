@@ -147,10 +147,30 @@ function playIndex(i, autoplay = true) {
   if (autoplay) diagStart(t);
   // Al restaurar la última canción no se descarga nada hasta pulsar play
   audio.preload = autoplay ? "auto" : "none";
+  if (autoplay) cutCleanly();
   audio.src = audioUrl(t.id);
   if (autoplay) { setLoading(true); audio.play().catch(() => {}); }
   updateMediaSession(t);
   persist(); renderAll();
+}
+// Safari (Mac, iPhone, iPad): si se cambia de canción mientras suena otra, deja escapar un
+// trocito de la anterior al arrancar la nueva y se oye como un corte. Se silencia y se para la
+// actual antes de cambiar, y el sonido vuelve cuando la nueva ya está sonando.
+// En Chrome y demás no hace falta y no se toca nada.
+let cutSeq = 0;
+function cutCleanly() {
+  if (!IS_APPLE_WEBKIT || audio.paused || !audio.getAttribute("src")) return;
+  const seq = ++cutSeq;
+  audio.muted = true;
+  audio.pause();
+  const restore = () => {
+    if (seq !== cutSeq) return;
+    cutSeq++;
+    audio.muted = IS_TOUCH ? false : (volume.muted || volume.level === 0);
+  };
+  audio.addEventListener("playing", () => setTimeout(restore, 60), { once: true });
+  audio.addEventListener("error", restore, { once: true });
+  setTimeout(restore, 8000); // por si la canción nueva tarda mucho o no llega a cargar
 }
 function playNow(track) {
   // Si ya está en la cola, salta a ella; si no, la inserta después de la actual.
