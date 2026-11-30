@@ -1187,6 +1187,9 @@ def _parse_range(h: str | None):
     return int(m.group(1)), (int(m.group(2)) if m.group(2) else None)
 
 
+_last_via: dict[str, str] = {}
+
+
 async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: int | None, low: bool = False):
     """Abre la descarga desde YouTube a partir de 'start'. Si YouTube la rechaza (URL caducada, o
     pedida con una IP y descargada con otra), se pide una URL nueva, a ser posible por otra ruta."""
@@ -1223,7 +1226,7 @@ async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: i
             continue
         if up.status_code >= 400:
             await up.aclose()
-            raise HTTPException(502, f"YouTube respondió {up.status_code}")
+            raise HTTPException(502, f"YouTube respondió {up.status_code} (ruta {route.name}, intento {attempt + 1})")
         total = None
         cr = up.headers.get("content-range", "")
         if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
@@ -1235,8 +1238,9 @@ async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: i
             # YouTube ha servido otro archivo (otro formato o versión): lo guardado ya no encaja
             AUDIO.forget(vid)
         AUDIO.remember(vid, total, info["mime"])
+        _last_via[vid] = f"{route.name}{' (2º intento)' if attempt else ''}"
         return up, info, total
-    raise HTTPException(502, "No se pudo abrir el audio")
+    raise HTTPException(502, f"No se pudo abrir el audio (último intento por {avoid or 'directa'})")
 
 
 async def _relay(up: httpx.Response, vid: str, offset: int, limit: int | None):
@@ -1435,6 +1439,9 @@ def _traced(gen, entry: dict, t0: float):
                     entry["primer_byte_ms"] = round((time.time() - t0) * 1000)
                 n += len(chunk)
                 yield chunk
+        except BaseException as e:
+            entry["error"] = (getattr(e, "detail", None) or str(e) or type(e).__name__)[:160]
+            raise
         finally:
             entry["kb_enviados"] = n // 1024
             entry["total_ms"] = round((time.time() - t0) * 1000)
@@ -1446,6 +1453,15 @@ async def stream(vid: str, request: Request, pre: int = 0):
     """pre=1: el navegador se adelanta y pide el principio de una canción que aún no suena."""
     if not ID_RE.match(vid):
         raise HTTPException(400, "ID no válido")
+    try:
+        return await _stream(vid, request, pre)
+    except HTTPException as e:
+        if _debug_server and _debug_server[0].get("video") == vid and "origen" not in _debug_server[0]:
+            _debug_server[0]["error"] = str(e.detail)[:160]
+        raise
+
+
+async def _stream(vid: str, request: Request, pre: int = 0):
     low = bool(pre)
     client: httpx.AsyncClient = request.app.state.http
     start, end = _parse_range(request.headers.get("range"))
@@ -1504,6 +1520,7 @@ async def stream(vid: str, request: Request, pre: int = 0):
                     yield chunk
 
         entry["origen"] = "almacén" + (" + YouTube" if have <= last else "")
+        entry["ruta"] = _last_via.get(vid, "")
         entry["espera_ms"] = round((time.time() - t0) * 1000)
         return StreamingResponse(_traced(body(), entry, t0), status_code=206, media_type=meta["mime"], headers=headers)
 
@@ -1513,6 +1530,7 @@ async def stream(vid: str, request: Request, pre: int = 0):
     out_headers.setdefault("accept-ranges", "bytes")
     out_headers["cache-control"] = "no-store"
     entry["origen"] = "YouTube"
+    entry["ruta"] = _last_via.get(vid, "")
     entry["espera_ms"] = round((time.time() - t0) * 1000)
     return StreamingResponse(_traced(_relay(up, vid, start, None), entry, t0), status_code=up.status_code,
                              media_type=info["mime"], headers=out_headers)
@@ -1774,6 +1792,42 @@ async def diag_rutas(v: str = "jNQXAC9IVRw"):
     out["precargas"] = {"ultima_hora": _spec_count(), "tope": _spec_budget(),
                         "salen_por": [x.name for x in _spec_routes()] or "ninguna (en espera)"}
     _diag_cache.update(t=time.time(), data=out)
+    return out
+
+
+@app.get("/diag/continuar")
+async def diag_continuar(v: str = "kJQP7kiw5Fk"):
+    """Hace lo mismo que el navegador al empezar una canción: pedir la URL como reproducción real,
+    bajar el principio y luego seguir desde el medio MB. Dice qué ruta y qué responde YouTube."""
+    if not ID_RE.match(v):
+        raise HTTPException(400, "ID no válido")
+    out = {}
+    try:
+        info = await resolve(v)
+    except HTTPException as e:
+        return {"resolver": f"falló: {e.detail}"}
+    q = parse_qs(urlsplit(info["url"]).query)
+    out["resolver"] = {"via": info.get("via"), "cliente": info.get("cliente"), "spec": info.get("spec"),
+                       "itag": (q.get("itag") or [None])[0], "clen": (q.get("clen") or [None])[0],
+                       "ip_en_url": (q.get("ip") or [None])[0], "mime": info.get("mime"),
+                       "cabeceras": list((info.get("headers") or {}).keys())}
+    route = ROUTES.get(info.get("via") or "directa") or ROUTES["directa"]
+    for name, rng in (("principio", "bytes=0-262143"), ("continuacion", "bytes=524288-786431"),
+                      ("hasta_el_final", "bytes=524288-")):
+        t0 = time.time()
+        try:
+            async with route.dl.stream("GET", info["url"], headers={**info["headers"], "Range": rng}) as r:
+                got = 0
+                async for chunk in r.aiter_bytes():
+                    got += len(chunk)
+                    if got >= 262144:
+                        break
+                out[name] = f"{r.status_code} · {got // 1024} KB en {time.time() - t0:.2f}s · {r.headers.get('content-range', '')}"
+        except Exception as e:
+            out[name] = f"falló: {type(e).__name__}: {str(e)[:120]}"
+    # y por la API de la web, como lo pide Chrome
+    store = AUDIO.have(v)
+    out["almacen_kb"] = store // 1024
     return out
 
 

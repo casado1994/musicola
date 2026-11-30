@@ -74,7 +74,7 @@ async function cargar() {
   if (!r.ok) { document.body.insertAdjacentHTML("beforeend", "<p>Error " + r.status + " (¿contraseña?)</p>"); return; }
   const d = await r.json();
   tabla(document.getElementById("c"), d.reproductor, ["hora", "navegador", "motor", "cancion", "loadstart", "progress", "loadedmetadata", "canplay", "playing", "waiting", "error"]);
-  tabla(document.getElementById("s"), d.servidor, ["hora", "navegador", "video", "rango", "guardado_kb", "origen", "espera_ms", "primer_byte_ms", "kb_enviados", "total_ms"]);
+  tabla(document.getElementById("s"), d.servidor, ["hora", "navegador", "video", "rango", "guardado_kb", "origen", "espera_ms", "primer_byte_ms", "kb_enviados", "total_ms", "ruta", "error"]);
 }
 cargar();
 </script></body></html>
