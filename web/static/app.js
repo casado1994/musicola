@@ -115,13 +115,14 @@ function renderAll() {
 // ---------- Diagnóstico: tiempos desde que pulsas hasta que suena (página /debug) ----------
 let diag = null;
 function diagStart(t) {
-  diag = { cancion: t.title.slice(0, 40), t0: performance.now(), ms: {} };
+  diag = { cancion: t.title.slice(0, 40), t0: performance.now(), ms: {},
+           motor: mseWanted(t) ? (heads.has(t.id) ? "instantáneo (precargada)" : "instantáneo") : USE_HLS && !hlsFailed.has(t.id) ? "hls" : "normal" };
 }
 function diagMark(ev) {
   if (!diag || diag.ms[ev] != null) return;
   diag.ms[ev] = Math.round(performance.now() - diag.t0);
   if (ev === "playing" || ev === "error") {
-    const body = JSON.stringify({ cancion: diag.cancion, ...diag.ms });
+    const body = JSON.stringify({ cancion: diag.cancion, motor: diag.motor, ...diag.ms });
     diag = null;
     fetch(withToken("/api/debug/client"), { method: "POST", headers: { "Content-Type": "application/json" }, body }).catch(() => {});
   }
@@ -140,6 +141,175 @@ function audioUrl(id) {
   return withToken(USE_HLS && !hlsFailed.has(id) ? `/api/hls/${id}.m3u8` : `/api/stream/${id}`);
 }
 
+// ---------- Motor «instantáneo» para Safari ----------
+// Con HLS, Safari no pide nada hasta que pulsas y luego hace varias peticiones seguidas
+// (lista, cabecera, primer fragmento): ~1 s aunque el servidor lo tenga todo listo.
+// Aquí la propia web descarga el audio y se lo entrega a Safari (Media Source):
+//  - el principio de las canciones que probablemente vas a poner (resultados, siguientes de
+//    la cola, la que estás tocando) se guarda en memoria ANTES de que pulses;
+//  - al pulsar se entrega al reproductor lo ya descargado: empieza a sonar casi al instante;
+//  - el resto de la canción se va bajando a trozos mientras suena.
+// Necesita iOS 17.1 o posterior (ManagedMediaSource) o Safari de Mac. Si algo falla, esa
+// canción vuelve sola al método anterior (HLS). Chrome y demás no usan nada de esto.
+//   ?motor=hls  -> desactivarlo en este dispositivo      ?motor=auto -> volver a lo normal
+const MSE_MIME = 'audio/mp4; codecs="mp4a.40.2"';
+const MSE_HEAD = 256 * 1024;     // principio que se guarda por adelantado (~15 s de música)
+const MSE_CHUNK = 1024 * 1024;   // trozos con los que se baja el resto
+const MSE_MAX_SECS = 20 * 60;    // canciones más largas: método anterior (no caben en memoria)
+const MSE_MAX_BYTES = 30 * 1024 * 1024;
+const MseSource = window.ManagedMediaSource || window.MediaSource;
+{
+  const m = new URLSearchParams(location.search).get("motor");
+  if (m === "auto") localStorage.removeItem("motor");
+  else if (m) localStorage.setItem("motor", m);
+}
+const motorPref = localStorage.getItem("motor");
+let mseOff = false;              // se apaga solo tras varios fallos seguidos
+let mseFails = 0;
+const mseFailed = new Set();     // canciones que no han funcionado con este motor
+const USE_MSE = motorPref !== "hls" && !!MseSource && (IS_APPLE_WEBKIT || motorPref === "mse") &&
+  (() => { try { return MseSource.isTypeSupported(MSE_MIME); } catch { return false; } })();
+
+// --- Principios de canción guardados en memoria ---
+const heads = new Map(); // id -> Promise<{buf, total, mime}>
+function getHead(id) {
+  let p = heads.get(id);
+  if (p) { heads.delete(id); heads.set(id, p); return p; } // se marca como usado hace poco
+  p = (async () => {
+    const r = await fetch(withToken(`/api/stream/${id}`), { headers: { Range: `bytes=0-${MSE_HEAD - 1}` } });
+    if (!r.ok) throw new Error(`error ${r.status}`);
+    const cr = r.headers.get("content-range") || "";
+    const buf = await r.arrayBuffer();
+    const total = cr.includes("/") && /^\d+$/.test(cr.split("/")[1]) ? +cr.split("/")[1]
+      : (r.status === 200 ? buf.byteLength : 0);
+    return { buf, total, mime: (r.headers.get("content-type") || "").split(";")[0].trim() };
+  })();
+  p.catch(() => { if (heads.get(id) === p) heads.delete(id); });
+  heads.set(id, p);
+  while (heads.size > 14) heads.delete(heads.keys().next().value);
+  return p;
+}
+// Cola de precarga: de una en una, para no saturar ni al móvil ni al servidor
+const headQueue = [];
+let headBusy = false;
+function queueHeads(ids, urgent = false) {
+  if (!USE_MSE || mseOff) return;
+  for (const id of urgent ? [...ids].reverse() : ids) {
+    if (!id || heads.has(id) || mseFailed.has(id)) continue;
+    const i = headQueue.indexOf(id);
+    if (i >= 0) headQueue.splice(i, 1);
+    if (urgent) headQueue.unshift(id); else headQueue.push(id);
+  }
+  headQueue.splice(8);
+  pumpHeads();
+}
+async function pumpHeads() {
+  if (headBusy) return;
+  headBusy = true;
+  while (headQueue.length) {
+    const id = headQueue.shift();
+    if (heads.has(id)) continue;
+    try { await getHead(id); } catch {}
+    await new Promise((res) => setTimeout(res, 150));
+  }
+  headBusy = false;
+}
+
+// --- Reproducción ---
+let mse = null; // sesión de la canción que suena con este motor
+function mseWanted(t) {
+  return USE_MSE && !mseOff && !mseFailed.has(t.id) && !(t.duration > MSE_MAX_SECS);
+}
+function mseStop() {
+  if (!mse) return;
+  const s = mse; mse = null;
+  s.dead = true;
+  s.ctrl.abort();
+  clearTimeout(s.watchdog);
+  setTimeout(() => URL.revokeObjectURL(s.url), 1000);
+}
+function mseAppend(s, sb, buf) {
+  return new Promise((res, rej) => {
+    const done = () => { sb.removeEventListener("updateend", done); sb.removeEventListener("error", bad); res(); };
+    const bad = () => { sb.removeEventListener("updateend", done); sb.removeEventListener("error", bad); rej(new Error("append")); };
+    sb.addEventListener("updateend", done); sb.addEventListener("error", bad);
+    try { sb.appendBuffer(buf); } catch (e) { sb.removeEventListener("updateend", done); sb.removeEventListener("error", bad); rej(e); }
+  });
+}
+async function mseAppendSafe(s, sb, buf) {
+  for (let tries = 0; ; tries++) {
+    try { return await mseAppend(s, sb, buf); }
+    catch (e) {
+      // Memoria llena: se libera lo ya escuchado y se espera a que avance la canción
+      if (e.name !== "QuotaExceededError" || tries > 60 || s.dead) throw e;
+      const cut = audio.currentTime - 20;
+      if (cut > 1 && !sb.updating) {
+        await new Promise((res) => { sb.addEventListener("updateend", res, { once: true }); try { sb.remove(0, cut); } catch { res(); } });
+      }
+      await new Promise((res) => setTimeout(res, 4000));
+    }
+  }
+}
+async function mseRun(s, t) {
+  const sb = s.ms.addSourceBuffer(MSE_MIME);
+  if (t.duration > 0) { try { s.ms.duration = t.duration; } catch {} }
+  const head = await getHead(t.id);
+  if (s.dead) return;
+  if (head.mime !== "audio/mp4" || !head.total) throw new Error("formato no compatible");
+  if (head.total > MSE_MAX_BYTES) throw new Error("demasiado larga");
+  await mseAppendSafe(s, sb, head.buf);
+  s.started = true;
+  // Con el principio ya entregado, Safari debería poder sonar enseguida; si no, método anterior
+  s.watchdog = setTimeout(() => { if (audio.readyState < 2) mseFail(s, "no arrancó con los datos entregados"); }, 5000);
+  let pos = head.buf.byteLength, errors = 0;
+  while (pos < head.total && !s.dead) {
+    const end = Math.min(pos + MSE_CHUNK, head.total) - 1;
+    let buf;
+    try {
+      const r = await fetch(withToken(`/api/stream/${t.id}`), { headers: { Range: `bytes=${pos}-${end}` }, signal: s.ctrl.signal });
+      if (!r.ok) throw new Error(`error ${r.status}`);
+      buf = await r.arrayBuffer();
+      if (!buf.byteLength) throw new Error("vacío");
+      errors = 0;
+    } catch (e) {
+      if (s.dead) return;
+      if (++errors > 6) throw e; // sin red un buen rato
+      await new Promise((res) => setTimeout(res, 1500 * errors));
+      continue;
+    }
+    if (s.dead) return;
+    await mseAppendSafe(s, sb, buf);
+    pos += buf.byteLength;
+  }
+  if (!s.dead && s.ms.readyState === "open") { try { s.ms.endOfStream(); } catch {} }
+}
+function mseFail(s, why) {
+  if (s.dead || mse !== s) return;
+  console.warn("[musicola] motor instantáneo:", why);
+  mseFailed.add(s.id);
+  if (++mseFails >= 3) mseOff = true;
+  const pos = s.started ? audio.currentTime : 0;
+  mseStop();
+  // Esta canción sigue con el método anterior, desde donde iba
+  if (current() && current().id === s.id) {
+    playIndex(state.index);
+    if (pos > 2) audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = pos; } catch {} }, { once: true });
+  }
+}
+function mseStart(t) {
+  mseStop();
+  const s = mse = { id: t.id, ms: new MseSource(), ctrl: new AbortController(), dead: false, started: false };
+  audio.disableRemotePlayback = true; // requisito de Safari para este modo
+  s.url = URL.createObjectURL(s.ms);
+  s.ms.addEventListener("sourceopen", () => {
+    clearTimeout(s.watchdog);
+    mseRun(s, t).catch((e) => mseFail(s, e && e.message || e));
+  }, { once: true });
+  // Si Safari no abre la fuente (versión sin soporte real), se vuelve al método anterior
+  s.watchdog = setTimeout(() => mseFail(s, "la fuente no se abrió"), 2500);
+  audio.src = s.url;
+}
+
 function playIndex(i, autoplay = true) {
   if (i < 0 || i >= state.queue.length) return;
   state.index = i;
@@ -148,8 +318,9 @@ function playIndex(i, autoplay = true) {
   // Al restaurar la última canción no se descarga nada hasta pulsar play
   audio.preload = autoplay ? "auto" : "none";
   if (autoplay) cutCleanly();
-  audio.src = audioUrl(t.id);
-  if (autoplay) { setLoading(true); audio.play().catch(() => {}); }
+  if (autoplay && mseWanted(t)) mseStart(t);
+  else { mseStop(); audio.disableRemotePlayback = false; audio.src = audioUrl(t.id); }
+  if (autoplay) { setLoading(true); audio.play().catch((e) => { if (e && e.name === "NotAllowedError") setLoading(false); }); }
   updateMediaSession(t);
   persist(); renderAll();
 }
@@ -204,6 +375,9 @@ function prev() {
 }
 function togglePlay() {
   if (!audio.src && state.queue.length) return playIndex(Math.max(0, state.index));
+  // Canción restaurada al abrir la web y aún sin cargar: se arranca con el motor instantáneo
+  if (USE_MSE && !mse && audio.paused && audio.readyState === 0 && audio.preload === "none" && current() && mseWanted(current()))
+    return playIndex(state.index);
   // Si la carga anterior falló, se vuelve a intentar desde cero
   if (audio.error && state.queue.length) return playIndex(Math.max(0, state.index));
   if (audio.paused) {
@@ -279,8 +453,14 @@ audio.addEventListener("timeupdate", () => {
   }
 });
 let errorStreak = 0;
-audio.addEventListener("playing", () => { errorStreak = 0; setStatus(""); });
+audio.addEventListener("playing", () => { errorStreak = 0; setStatus(""); if (mse) mseFails = 0; });
+audio.addEventListener("durationchange", () => {
+  if (!isFinite(audio.duration)) return;
+  $("#seek").max = Math.floor(audio.duration || 0);
+  $("#t-dur").textContent = fmt(audio.duration);
+});
 audio.addEventListener("error", async () => {
+  if (mse) { mseFail(mse, "error del reproductor"); return; } // reintenta con el método anterior
   setLoading(false);
   const t = current();
   if (!t) return;
@@ -355,10 +535,14 @@ function prefetchMany(ids) {
   if (!list || list === lastMany) return;
   lastMany = list;
   fetch(withToken(`/api/prefetch_many?ids=${list}`)).catch(() => {});
+  // Safari: además, el principio de las primeras se guarda ya en este dispositivo
+  clearTimeout(prefetchMany.t);
+  prefetchMany.t = setTimeout(() => queueHeads(ids.filter(Boolean).slice(0, 4)), 400);
 }
 
 function prefetch(id, audio = false) {
   const key = id + (audio ? ":a" : "");
+  if (audio) queueHeads([id], true); // Safari: la que estás tocando, la primera
   if (prefetched.has(key)) return;
   prefetched.add(key);
   setTimeout(() => prefetched.delete(key), 3 * 3600 * 1000); // las URLs caducan a las ~4 h en el servidor
