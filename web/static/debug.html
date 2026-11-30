@@ -10,6 +10,13 @@
  a{color:#ff4d6d}
 </style></head><body>
 <button onclick="cargar()">Actualizar</button> <a href="/">← Volver a Musicola</a>
+<h2>Guardado en este dispositivo</h2>
+<p id="lib">Comprobando…</p>
+<button id="libdel" style="display:none;background:#2a2a31" onclick="borrarBiblioteca()">Borrar las canciones guardadas</button>
+<h2>Salidas del servidor hacia YouTube</h2>
+<p>La directa es la IP del servidor (solo para lo que pones de verdad); warp6 y warp4 son las de reserva y las de las precargas.</p>
+<div class="wrap"><table id="r"></table></div>
+<p id="estado"></p>
 <h2>Reproductor (ms desde que pulsas)</h2>
 <p>playing = empieza a sonar. loadedmetadata = el navegador ya sabe la duración.</p>
 <div class="wrap"><table id="c"></table></div>
@@ -24,7 +31,45 @@ function tabla(el, rows, cols) {
     const v = r[c] ?? ""; return `<td class="${typeof v === "number" ? "n" : ""}">${String(v).replace(/</g, "&lt;")}</td>`;
   }).join("") + "</tr>").join("");
 }
+// Canciones cuyo audio completo está en este dispositivo (suenan sin servidor ni YouTube)
+function biblioteca() {
+  return new Promise((res) => {
+    let o; try { o = indexedDB.open("musicola", 1); } catch { return res(null); }
+    o.onupgradeneeded = () => { o.result.createObjectStore("audio"); o.result.createObjectStore("meta", { keyPath: "id" }); };
+    o.onerror = () => res(null);
+    o.onsuccess = () => { const q = o.result.transaction("meta").objectStore("meta").getAll(); q.onsuccess = () => res({ db: o.result, items: q.result }); q.onerror = () => res(null); };
+  });
+}
+async function verBiblioteca() {
+  const b = await biblioteca();
+  const el = document.getElementById("lib");
+  if (!b) { el.textContent = "Este navegador no deja guardar canciones (¿navegación privada?)."; return; }
+  const mb = b.items.reduce((n, m) => n + m.bytes, 0) / 1048576;
+  el.textContent = b.items.length ? `${b.items.length} canciones, ${mb.toFixed(0)} MB (tope: 600 MB; al llenarse se borran las que hace más tiempo que no suenan).`
+    : "Todavía ninguna. Se guardan solas las canciones que escuchas.";
+  document.getElementById("libdel").style.display = b.items.length ? "" : "none";
+  b.db.close();
+}
+async function borrarBiblioteca() {
+  if (!confirm("¿Borrar todas las canciones guardadas en este dispositivo?")) return;
+  const b = await biblioteca(); if (!b) return;
+  const tx = b.db.transaction(["audio", "meta"], "readwrite");
+  tx.objectStore("audio").clear(); tx.objectStore("meta").clear();
+  tx.oncomplete = () => { b.db.close(); verBiblioteca(); };
+}
+async function verRutas() {
+  try {
+    const h = await (await fetch("/healthz")).json();
+    const filas = Object.entries(h.estrategias || {}).filter(([k]) => k.startsWith("rapida")).map(([k, v]) => {
+      const ruta = k === "rapida" ? "directa" : k.replace("rapida-", "");
+      return { ruta, conexion: ruta === "directa" ? "—" : ((h.warp || {})[ruta] || ""), uso: v, ultimo_error: (h.ultimos_errores || {})[k] || "" };
+    });
+    tabla(document.getElementById("r"), filas, ["ruta", "conexion", "uso", "ultimo_error"]);
+    document.getElementById("estado").textContent = `Estado: ${h.estado} · precargas en la última hora: ${h.precargas_ultima_hora} · yt-dlp ${h.yt_dlp}`;
+  } catch {}
+}
 async function cargar() {
+  verBiblioteca(); verRutas();
   const r = await fetch("/api/debug" + (token ? "?t=" + encodeURIComponent(token) : ""));
   if (!r.ok) { document.body.insertAdjacentHTML("beforeend", "<p>Error " + r.status + " (¿contraseña?)</p>"); return; }
   const d = await r.json();

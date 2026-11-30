@@ -160,9 +160,11 @@ FAST_CLIENT = os.environ.get("FAST_CLIENT", "0" if COOKIE_FILE else "1") != "0"
 # "warp6" y "warp4": dos túneles Cloudflare WARP independientes (warp.sh), uno con salida IPv6 y
 #            otro IPv4: dos IP más, gratis, sin cuenta y SIN COOKIES. Por ellos sale el trabajo
 #            especulativo (precargas) y son la reserva inmediata si YouTube bloquea la directa.
-# Cada túnel usa una sola familia de IP a propósito: las URLs de audio de YouTube solo valen para
-# la IP que las pidió, y con las dos familias mezcladas la petición y la descarga podrían salir
-# con IP distintas. Por lo mismo, cada canción recuerda su ruta y el audio se baja por ella.
+#            YouTube las valora por separado: en las pruebas, con la directa y la IPv6 bloqueadas
+#            la IPv4 seguía funcionando, y al revés.
+# Cada túnel sale siempre con la misma familia de IP a propósito: las URLs de audio de YouTube
+# solo valen para la IP que las pidió. Por lo mismo, cada canción recuerda su ruta y el audio
+# se baja por ella.
 WARP_DIR = os.environ.get("WARP_DIR", "/tmp/warp")
 WARP_ROUTES: dict[str, str] = {}
 if os.environ.get("WARP", "1") != "0":
@@ -996,20 +998,16 @@ async def _keep_alive(client: httpx.AsyncClient):
 
 
 async def _warm_up():
-    """Al arrancar, resuelve un vídeo cualquiera para que yt-dlp descargue y deje en caché
-    el reproductor de YouTube y su reto JavaScript: así la primera canción real va más rápida."""
+    """Al arrancar, una única petición por la ruta directa: deja listo el identificador de
+    visitante y, si YouTube ya la tiene bloqueada, se sabe desde el principio (sin insistir)."""
     await asyncio.sleep(2)
-    if DIRECT.available():
+    direct = ROUTES["directa"]
+    if direct.fast.available() and direct.api is not None:
         try:
-            await _resolve_direct("jNQXAC9IVRw")
-            print("[musicola] vía rápida disponible: no hace falta calentar yt-dlp", flush=True)
-            return
-        except Exception as e:
-            print(f"[musicola] vía rápida no disponible al arrancar ({str(e)[:100]})", flush=True)
-    try:
-        await asyncio.to_thread(_resolve_sync, "jNQXAC9IVRw")
-    except Exception as e:
-        print(f"[musicola] calentamiento fallido: {e}", flush=True)
+            if await _try_fast(direct, "jNQXAC9IVRw"):
+                print("[musicola] ruta directa disponible", flush=True)
+        except VideoProblem:
+            pass
 
 
 app = FastAPI(title="Musicola", lifespan=lifespan)

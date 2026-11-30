@@ -43,11 +43,18 @@ jobs:
           import httpx
           c = httpx.Client(proxy='http://127.0.0.1:$p', timeout=20)
           ips = set()
-          for i in range(6):
+          for i in range(10):
               t = httpx.get('https://www.cloudflare.com/cdn-cgi/trace', proxy='http://127.0.0.1:$p', timeout=20).text
               d = dict(l.split('=', 1) for l in t.split() if '=' in l)
               ips.add(d.get('ip')); last = d
-          print('ip:', ips, '| warp:', last.get('warp'), '| colo:', last.get('colo'), '| loc:', last.get('loc'))
+          fam = {('IPv6' if ':' in i else 'IPv4') for i in ips if i}
+          print('ip:', ips, '| familias:', fam, '| warp:', last.get('warp'), '| colo:', last.get('colo'), '| loc:', last.get('loc'))
+          assert len(fam) == 1, 'el túnel mezcla IPv4 e IPv6'
+          import socket
+          for host in ('www.youtube.com', 'music.youtube.com', 'redirector.googlevideo.com'):
+              try: v6 = bool(socket.getaddrinfo(host, 443, socket.AF_INET6))
+              except OSError: v6 = False
+              print(' ', host, 'tiene IPv6' if v6 else 'NO tiene IPv6')
           print('youtube:', c.get('https://www.youtube.com/generate_204').status_code)
           print('googlevideo:', c.get('https://redirector.googlevideo.com/generate_204').status_code)
           " || echo "(falló la comprobación del puerto $p)"

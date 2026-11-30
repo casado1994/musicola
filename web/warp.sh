@@ -5,9 +5,12 @@
 #   wgcf      -> registra un dispositivo WARP y genera su perfil WireGuard
 #   wireproxy -> abre ese túnel sin permisos especiales y lo ofrece como proxy local (HTTP)
 #
-# Uso: warp.sh <nombre> <puerto> <familia: 4 o 6>
-# Cada túnel es un dispositivo WARP distinto y usa UNA sola familia de IP: así la petición a
-# YouTube y la descarga del audio salen siempre con la misma IP (YouTube lo exige).
+# Uso: warp.sh <nombre> <puerto> <familia: 6 o 4>
+# Cada túnel es un dispositivo WARP distinto y sale siempre con la misma familia de IP, para que
+# la petición a YouTube y la descarga del audio lleven la misma IP (YouTube lo exige):
+#   6 -> perfil completo: wireproxy prefiere IPv6 siempre que el destino lo tenga (YouTube lo tiene).
+#        (Un perfil solo-IPv6 no funciona: el DNS de dentro del túnel deja de responder.)
+#   4 -> perfil recortado a IPv4: sale con la IP IPv4 compartida de WARP.
 # Este script vigila el túnel: si se cae lo relanza y, si main.py crea el archivo "rotate",
 # registra un dispositivo nuevo (identidad nueva).
 NAME="${1:-warp6}"
@@ -16,16 +19,16 @@ FAMILY="${3:-6}"
 D="${WARP_DIR:-/tmp/warp}/$NAME"
 mkdir -p "$D" && cd "$D" || exit 1
 
-# Deja en el perfil solo las direcciones de la familia elegida y añade el proxy local
+# Prepara el perfil para wireproxy (recortado a IPv4 si toca) y añade el proxy local
 make_conf() {
   python3 - "$FAMILY" "$PORT" <<'PY'
 import re, sys
 family, port = sys.argv[1], sys.argv[2]
-keep = (lambda a: ":" in a) if family == "6" else (lambda a: ":" not in a)
+keep = lambda a: ":" not in a
 out = []
 for line in open("wgcf-profile.conf"):
     m = re.match(r"\s*(Address|DNS|AllowedIPs)\s*=\s*(.*)", line)
-    if m:
+    if m and family == "4":
         vals = [v.strip() for v in m.group(2).split(",") if v.strip() and keep(v.strip())]
         if not vals:
             continue

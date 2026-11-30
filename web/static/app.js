@@ -116,7 +116,9 @@ function renderAll() {
 let diag = null;
 function diagStart(t) {
   diag = { cancion: t.title.slice(0, 40), t0: performance.now(), ms: {},
-           motor: mseWanted(t) ? (heads.has(t.id) ? "instantáneo (precargada)" : "instantáneo") : USE_HLS && !hlsFailed.has(t.id) ? "hls" : "normal" };
+           motor: Offline.has(t.id) && (mseWanted(t) || !IS_APPLE_WEBKIT) ? "guardada en el dispositivo"
+             : mseWanted(t) ? (heads.get(t.id) && heads.get(t.id).done ? "instantáneo (precargada)" : "instantáneo")
+             : USE_HLS && !hlsFailed.has(t.id) ? "hls" : "normal" };
 }
 function diagMark(ev) {
   if (!diag || diag.ms[ev] != null) return;
@@ -170,35 +172,137 @@ const mseFailed = new Set();     // canciones que no han funcionado con este mot
 const USE_MSE = motorPref !== "hls" && !!MseSource && (IS_APPLE_WEBKIT || motorPref === "mse") &&
   (() => { try { return MseSource.isTypeSupported(MSE_MIME); } catch { return false; } })();
 
+// ---------- Biblioteca en el dispositivo ----------
+// El audio completo de lo que ya has escuchado se guarda en este dispositivo (IndexedDB).
+// Al repetir una canción no hace falta ni el servidor ni YouTube: empieza al instante y sigue
+// funcionando aunque YouTube esté limitando al servidor o no haya cobertura.
+// Tope de espacio: al llenarse se borra lo que hace más tiempo que no suena.
+const OFFLINE_MAX = 600 * 1024 * 1024;
+const OFFLINE_MAX_SONG = 30 * 1024 * 1024;
+const Offline = (() => {
+  const meta = new Map(); // id -> {id, bytes, mime, at}
+  let dbp = null;
+  const req = (q) => new Promise((res, rej) => { q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const done = (tx) => new Promise((res, rej) => { tx.oncomplete = () => res(); tx.onerror = tx.onabort = () => rej(tx.error || new Error("abortada")); });
+  function db() {
+    if (!dbp) dbp = new Promise((res, rej) => {
+      let o;
+      try { o = indexedDB.open("musicola", 1); } catch (e) { return rej(e); }
+      o.onupgradeneeded = () => { o.result.createObjectStore("audio"); o.result.createObjectStore("meta", { keyPath: "id" }); };
+      o.onsuccess = () => res(o.result);
+      o.onerror = () => rej(o.error);
+      o.onblocked = () => rej(new Error("bloqueada"));
+    });
+    return dbp;
+  }
+  // Sin almacenamiento (p. ej. navegación privada) la web funciona igual, solo que sin biblioteca
+  const ready = (async () => {
+    try {
+      const d = await db();
+      for (const m of await req(d.transaction("meta").objectStore("meta").getAll())) meta.set(m.id, m);
+    } catch {}
+  })();
+  const total = () => { let n = 0; for (const m of meta.values()) n += m.bytes; return n; };
+  async function remove(id) {
+    meta.delete(id);
+    try {
+      const tx = (await db()).transaction(["audio", "meta"], "readwrite");
+      tx.objectStore("audio").delete(id); tx.objectStore("meta").delete(id);
+      await done(tx);
+    } catch {}
+  }
+  async function makeRoom(bytes) {
+    const oldest = [...meta.values()].sort((a, b) => a.at - b.at);
+    let size = total();
+    while (size + bytes > OFFLINE_MAX && oldest.length) { const m = oldest.shift(); size -= m.bytes; await remove(m.id); }
+  }
+  async function get(id) {
+    if (!meta.has(id)) return null;
+    try {
+      const d = await db();
+      const buf = await req(d.transaction("audio").objectStore("audio").get(id));
+      if (!buf || buf.byteLength !== meta.get(id).bytes) { await remove(id); return null; } // incompleta o borrada por el sistema
+      const m = { ...meta.get(id), at: Date.now() };
+      meta.set(id, m);
+      try { d.transaction("meta", "readwrite").objectStore("meta").put(m); } catch {}
+      return { buf, mime: m.mime };
+    } catch { return null; }
+  }
+  let asked = false;
+  async function put(id, buf, mime) {
+    if (!buf || !buf.byteLength || buf.byteLength > OFFLINE_MAX_SONG || meta.has(id)) return false;
+    await ready;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await makeRoom(buf.byteLength);
+        const m = { id, bytes: buf.byteLength, mime: mime || "audio/mp4", at: Date.now() };
+        const tx = (await db()).transaction(["audio", "meta"], "readwrite");
+        tx.objectStore("audio").put(buf, id); tx.objectStore("meta").put(m);
+        await done(tx);
+        meta.set(id, m);
+        // Se pide al navegador que no borre estos datos por su cuenta
+        if (!asked) { asked = true; try { navigator.storage && navigator.storage.persist && navigator.storage.persist().catch(() => {}); } catch {} }
+        return true;
+      } catch (e) {
+        // Sin sitio en el dispositivo: se libera un tercio de lo guardado y se prueba una vez más
+        if (attempt || !meta.size) return false;
+        const oldest = [...meta.values()].sort((a, b) => a.at - b.at);
+        for (const m of oldest.slice(0, Math.ceil(oldest.length / 3))) await remove(m.id);
+      }
+    }
+    return false;
+  }
+  return { ready, has: (id) => meta.has(id), get, put, remove, total, count: () => meta.size };
+})();
+
 // --- Principios de canción guardados en memoria ---
-const heads = new Map(); // id -> Promise<{buf, total, mime}>
-function getHead(id) {
-  let p = heads.get(id);
-  if (p) { heads.delete(id); heads.set(id, p); return p; } // se marca como usado hace poco
-  p = (async () => {
-    const r = await fetch(withToken(`/api/stream/${id}`), { headers: { Range: `bytes=0-${MSE_HEAD - 1}` } });
-    if (!r.ok) throw new Error(`error ${r.status}`);
+// Los que se piden por adelantado van marcados (pre=1): el servidor los trata como precarga
+// (sin prisa y sin usar su IP principal). Si pulsas una canción cuyo principio aún está en esa
+// cola lenta, se pide además como reproducción real y se usa lo primero que llegue.
+const heads = new Map(); // id -> {p: Promise<{buf, total, mime}>, low, done}
+let headPause = 0;       // el servidor ha pedido calma: hasta cuándo no se precarga
+function fetchHead(id, low) {
+  return (async () => {
+    const r = await fetch(withToken(`/api/stream/${id}${low ? "?pre=1" : ""}`), { headers: { Range: `bytes=0-${MSE_HEAD - 1}` } });
+    if (!r.ok) {
+      const e = new Error(`error ${r.status}`);
+      e.server = true; e.deferred = r.status === 503;
+      throw e;
+    }
     const cr = r.headers.get("content-range") || "";
     const buf = await r.arrayBuffer();
     const total = cr.includes("/") && /^\d+$/.test(cr.split("/")[1]) ? +cr.split("/")[1]
       : (r.status === 200 ? buf.byteLength : 0);
     return { buf, total, mime: (r.headers.get("content-type") || "").split(";")[0].trim() };
   })();
-  p.catch(() => { if (heads.get(id) === p) heads.delete(id); });
-  heads.set(id, p);
+}
+function keepHead(id, p, low) {
+  const h = { p, low, done: false };
+  p.then(() => { h.done = true; }, () => { if (heads.get(id) === h) heads.delete(id); });
+  heads.set(id, h);
   while (heads.size > 14) heads.delete(heads.keys().next().value);
-  return p;
+  return h;
+}
+function getHead(id, low = false) {
+  let h = heads.get(id);
+  if (!h) return keepHead(id, fetchHead(id, low), low).p;
+  heads.delete(id); heads.set(id, h); // se marca como usado hace poco
+  if (!low && h.low && !h.done) {
+    const first = Promise.any([h.p, fetchHead(id, false)]).catch((e) => { throw (e.errors && e.errors[1]) || e; });
+    h = keepHead(id, first, false);
+  }
+  return h.p;
 }
 // Cola de precarga: de una en una, para no saturar ni al móvil ni al servidor
-const headQueue = [];
+const headQueue = []; // [id, urgente]
 let headBusy = false;
 function queueHeads(ids, urgent = false) {
   if (!USE_MSE || mseOff) return;
   for (const id of urgent ? [...ids].reverse() : ids) {
-    if (!id || heads.has(id) || mseFailed.has(id)) continue;
-    const i = headQueue.indexOf(id);
+    if (!id || heads.has(id) || mseFailed.has(id) || Offline.has(id)) continue;
+    const i = headQueue.findIndex((q) => q[0] === id);
     if (i >= 0) headQueue.splice(i, 1);
-    if (urgent) headQueue.unshift(id); else headQueue.push(id);
+    if (urgent) headQueue.unshift([id, true]); else headQueue.push([id, false]);
   }
   headQueue.splice(8);
   pumpHeads();
@@ -207,9 +311,10 @@ async function pumpHeads() {
   if (headBusy) return;
   headBusy = true;
   while (headQueue.length) {
-    const id = headQueue.shift();
-    if (heads.has(id)) continue;
-    try { await getHead(id); } catch {}
+    const [id, urgent] = headQueue.shift();
+    if (heads.has(id) || (!urgent && Date.now() < headPause)) continue;
+    try { await getHead(id, !urgent); }
+    catch (e) { if (e && e.deferred) headPause = Date.now() + 90 * 1000; }
     await new Promise((res) => setTimeout(res, 150));
   }
   headBusy = false;
@@ -253,14 +358,31 @@ async function mseAppendSafe(s, sb, buf) {
 async function mseRun(s, t) {
   const sb = s.ms.addSourceBuffer(MSE_MIME);
   if (t.duration > 0) { try { s.ms.duration = t.duration; } catch {} }
+  const arm = () => {
+    s.started = true;
+    // Con el principio ya entregado, Safari debería poder sonar enseguida; si no, método anterior
+    s.watchdog = setTimeout(() => { if (audio.readyState < 2) mseFail(s, "no arrancó con los datos entregados"); }, 5000);
+  };
+  // 1) ¿Está entera en este dispositivo? Entonces no se pide nada a nadie
+  const local = Offline.has(t.id) ? await Offline.get(t.id) : null;
+  if (s.dead) return;
+  if (local) {
+    s.local = true;
+    for (let pos = 0; pos < local.buf.byteLength && !s.dead; pos += MSE_CHUNK) {
+      await mseAppendSafe(s, sb, local.buf.slice(pos, pos + MSE_CHUNK));
+      if (!pos) arm();
+    }
+    if (!s.dead && s.ms.readyState === "open") { try { s.ms.endOfStream(); } catch {} }
+    return;
+  }
+  // 2) Del servidor: el principio (quizá ya precargado) y luego el resto a trozos
   const head = await getHead(t.id);
   if (s.dead) return;
   if (head.mime !== "audio/mp4" || !head.total) throw new Error("formato no compatible");
   if (head.total > MSE_MAX_BYTES) throw new Error("demasiado larga");
   await mseAppendSafe(s, sb, head.buf);
-  s.started = true;
-  // Con el principio ya entregado, Safari debería poder sonar enseguida; si no, método anterior
-  s.watchdog = setTimeout(() => { if (audio.readyState < 2) mseFail(s, "no arrancó con los datos entregados"); }, 5000);
+  arm();
+  const parts = [head.buf];
   let pos = head.buf.byteLength, errors = 0;
   while (pos < head.total && !s.dead) {
     const end = Math.min(pos + MSE_CHUNK, head.total) - 1;
@@ -273,25 +395,37 @@ async function mseRun(s, t) {
       errors = 0;
     } catch (e) {
       if (s.dead) return;
-      if (++errors > 6) throw e; // sin red un buen rato
+      if (++errors > 6) { e.server = true; throw e; } // sin red (o sin servidor) un buen rato
       await new Promise((res) => setTimeout(res, 1500 * errors));
       continue;
     }
     if (s.dead) return;
     await mseAppendSafe(s, sb, buf);
+    parts.push(buf);
     pos += buf.byteLength;
   }
-  if (!s.dead && s.ms.readyState === "open") { try { s.ms.endOfStream(); } catch {} }
+  if (s.dead) return;
+  if (s.ms.readyState === "open") { try { s.ms.endOfStream(); } catch {} }
+  // Ya está entera: se guarda en el dispositivo para la próxima vez
+  if (pos === head.total) {
+    new Blob(parts).arrayBuffer().then((all) => Offline.put(t.id, all, "audio/mp4")).catch(() => {});
+  }
 }
-function mseFail(s, why) {
+function mseFail(s, why, server = false) {
   if (s.dead || mse !== s) return;
   console.warn("[musicola] motor instantáneo:", why);
-  mseFailed.add(s.id);
-  if (++mseFails >= 3) mseOff = true;
   const pos = s.started ? audio.currentTime : 0;
+  const t = current();
   mseStop();
-  // Esta canción sigue con el método anterior, desde donde iba
-  if (current() && current().id === s.id) {
+  if (server) {
+    // No es cosa del motor: el servidor no ha podido dar la canción (p. ej. YouTube lo limita)
+    if (t && t.id === s.id) playbackTrouble(t);
+    return;
+  }
+  if (s.local) Offline.remove(s.id);  // la copia guardada no servía: se vuelve a pedir
+  else { mseFailed.add(s.id); if (++mseFails >= 3) mseOff = true; }
+  // Esta canción sigue con el método anterior (o desde el servidor), desde donde iba
+  if (t && t.id === s.id) {
     playIndex(state.index);
     if (pos > 2) audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = pos; } catch {} }, { once: true });
   }
@@ -303,7 +437,7 @@ function mseStart(t) {
   s.url = URL.createObjectURL(s.ms);
   s.ms.addEventListener("sourceopen", () => {
     clearTimeout(s.watchdog);
-    mseRun(s, t).catch((e) => mseFail(s, e && e.message || e));
+    mseRun(s, t).catch((e) => mseFail(s, e && e.message || e, !!(e && e.server)));
   }, { once: true });
   // Si Safari no abre la fuente (versión sin soporte real), se vuelve al método anterior
   s.watchdog = setTimeout(() => mseFail(s, "la fuente no se abrió"), 2500);
@@ -318,11 +452,52 @@ function playIndex(i, autoplay = true) {
   // Al restaurar la última canción no se descarga nada hasta pulsar play
   audio.preload = autoplay ? "auto" : "none";
   if (autoplay) cutCleanly();
+  localStop();
+  let deferred = false; // la copia local se lee en unos ms: el play() se da entonces
   if (autoplay && mseWanted(t)) mseStart(t);
+  else if (autoplay && !IS_APPLE_WEBKIT && Offline.has(t.id)) { localStart(t); deferred = true; }
   else { mseStop(); audio.disableRemotePlayback = false; audio.src = audioUrl(t.id); }
-  if (autoplay) { setLoading(true); audio.play().catch((e) => { if (e && e.name === "NotAllowedError") setLoading(false); }); }
+  if (autoplay) {
+    setLoading(true);
+    if (!deferred) audio.play().catch((e) => { if (e && e.name === "NotAllowedError") setLoading(false); });
+  }
   updateMediaSession(t);
   persist(); renderAll();
+}
+// Chrome y demás navegadores: si la canción está guardada en el dispositivo, suena desde ahí
+// (sin servidor ni YouTube). Leerla tarda unos milisegundos; mientras, sigue lo que sonaba.
+let localSeq = 0, localUrl = null;
+function localStop() {
+  localSeq++;
+  if (localUrl) { const u = localUrl; localUrl = null; setTimeout(() => URL.revokeObjectURL(u), 1000); }
+}
+function localStart(t) {
+  mseStop();
+  const seq = localSeq;
+  Offline.get(t.id).then((rec) => {
+    if (seq !== localSeq) return; // ya se ha puesto otra canción
+    audio.disableRemotePlayback = false;
+    if (rec) { localUrl = URL.createObjectURL(new Blob([rec.buf], { type: rec.mime })); audio.src = localUrl; }
+    else audio.src = audioUrl(t.id);
+    audio.play().catch(() => {});
+  });
+}
+// En escritorio, lo que suena desde el servidor se guarda en el dispositivo cuando ya llevas un
+// rato escuchándolo (el servidor ya lo tiene, no se vuelve a pedir a YouTube). En el móvil no:
+// sería gastar datos dos veces (en iPhone ya lo hace el motor instantáneo sin coste).
+const savingLocal = new Set();
+async function saveLocal(t) {
+  if (savingLocal.has(t.id) || Offline.has(t.id) || t.duration > MSE_MAX_SECS) return;
+  savingLocal.add(t.id);
+  try {
+    const r = await fetch(withToken(`/api/stream/${t.id}`));
+    const mime = (r.headers.get("content-type") || "").split(";")[0].trim();
+    if (!r.ok || !mime.startsWith("audio/") || +(r.headers.get("content-length") || 0) > OFFLINE_MAX_SONG) {
+      try { r.body && r.body.cancel(); } catch {}
+      return;
+    }
+    await Offline.put(t.id, await r.arrayBuffer(), mime);
+  } catch {}
 }
 // Safari (Mac, iPhone, iPad): si se cambia de canción mientras suena otra, deja escapar un
 // trocito de la anterior al arrancar la nueva y se oye como un corte. Se silencia y se para la
@@ -376,7 +551,8 @@ function prev() {
 function togglePlay() {
   if (!audio.src && state.queue.length) return playIndex(Math.max(0, state.index));
   // Canción restaurada al abrir la web y aún sin cargar: se arranca con el motor instantáneo
-  if (USE_MSE && !mse && audio.paused && audio.readyState === 0 && audio.preload === "none" && current() && mseWanted(current()))
+  if (!mse && audio.paused && audio.readyState === 0 && audio.preload === "none" && current() &&
+      ((USE_MSE && mseWanted(current())) || Offline.has(current().id)))
     return playIndex(state.index);
   // Si la carga anterior falló, se vuelve a intentar desde cero
   if (audio.error && state.queue.length) return playIndex(Math.max(0, state.index));
@@ -446,6 +622,7 @@ audio.addEventListener("loadedmetadata", () => {
   $("#t-dur").textContent = fmt(audio.duration);
 });
 audio.addEventListener("timeupdate", () => {
+  if (!IS_TOUCH && !mse && !localUrl && audio.currentTime > 20 && current() && (audio.getAttribute("src") || "").includes("/api/stream/")) saveLocal(current());
   if (!seeking) $("#seek").value = Math.floor(audio.currentTime);
   $("#t-cur").textContent = fmt(audio.currentTime);
   if ("mediaSession" in navigator && audio.duration && navigator.mediaSession.setPositionState) {
@@ -464,9 +641,15 @@ audio.addEventListener("error", async () => {
   setLoading(false);
   const t = current();
   if (!t) return;
+  // La copia guardada en el dispositivo no se ha podido leer: se borra y se pide al servidor
+  if (localUrl && audio.getAttribute("src") === localUrl) { await Offline.remove(t.id); playIndex(state.index); return; }
   // Si falló con HLS, se reintenta al momento de la forma normal
-  if (USE_HLS && !hlsFailed.has(t.id)) { hlsFailed.add(t.id); playIndex(state.index); return; }
-  // Pregunta al servidor el motivo exacto del fallo
+  if (USE_HLS && !hlsFailed.has(t.id) && (audio.getAttribute("src") || "").includes("/api/hls/")) { hlsFailed.add(t.id); playIndex(state.index); return; }
+  playbackTrouble(t);
+});
+// El servidor no ha podido dar una canción: se averigua el motivo y, sobre todo, que no pare la música
+async function playbackTrouble(t) {
+  setLoading(false);
   let why = "";
   try {
     const r = await fetch(withToken(`/api/stream/${t.id}`), { headers: { Range: "bytes=0-1" } });
@@ -474,13 +657,22 @@ audio.addEventListener("error", async () => {
     else if (!r.ok) why = (await r.json().catch(() => ({}))).detail || `error ${r.status}`;
     else why = "el navegador no pudo leer el audio";
   } catch (e) { why = "sin conexión con el servidor"; }
-  setStatus(`No se pudo reproducir «${t.title}»: ${why}`);
-  if (/not a bot|Sign in|no eres un bot/i.test(why)) {
-    // YouTube ha limitado al servidor: cambia de salida él solo, no hay que hacer nada
-    setStatus(`YouTube está limitando el servidor ahora mismo. Se reintenta solo en unos segundos…`);
+  if (!current() || current().id !== t.id) return; // mientras tanto se ha puesto otra canción
+  const limited = /limitando|not a bot|no eres un bot/i.test(why);
+  const offline = /sin conexión/.test(why);
+  setStatus(limited ? "YouTube está limitando el servidor ahora mismo. Se arregla solo en unos minutos."
+    : `No se pudo reproducir «${t.title}»: ${why}`);
+  // Sin servidor o sin YouTube siguen sonando las canciones guardadas en este dispositivo
+  if (limited || offline) {
+    const j = state.queue.findIndex((q, i) => i > state.index && Offline.has(q.id));
+    if (j >= 0) {
+      toast(limited ? "YouTube limita el servidor: suenan tus canciones guardadas" : "Sin conexión: suenan tus canciones guardadas");
+      setTimeout(() => { if (current() && current().id === t.id) playIndex(j); }, 1200);
+      return;
+    }
   }
-  if (++errorStreak < 3 && state.index < state.queue.length - 1) setTimeout(() => next(true), 2500);
-});
+  if (++errorStreak < 3 && state.index < state.queue.length - 1) setTimeout(() => { if (current() && current().id === t.id) next(true); }, 2500);
+}
 // ---------- Modo radio ----------
 let radioBusy = false;
 // Si quedan pocas canciones en la cola, añade canciones parecidas a la que suena
@@ -530,8 +722,13 @@ function prefetchNext() {
 const prefetched = new Set();
 // Pide al servidor que prepare varias canciones (en ese orden; lo último pedido va primero)
 let lastMany = "";
+// ¿Esta canción puede sonar desde el dispositivo, sin servidor? Entonces no hay nada que preparar
+function playsLocal(id) {
+  return Offline.has(id) && (IS_APPLE_WEBKIT ? USE_MSE && !mseOff && !mseFailed.has(id) : true);
+}
 function prefetchMany(ids) {
-  const list = ids.filter(Boolean).slice(0, 40).join(",");
+  ids = ids.filter((id) => id && !playsLocal(id));
+  const list = ids.slice(0, 40).join(",");
   if (!list || list === lastMany) return;
   lastMany = list;
   fetch(withToken(`/api/prefetch_many?ids=${list}`)).catch(() => {});
@@ -542,6 +739,7 @@ function prefetchMany(ids) {
 
 function prefetch(id, audio = false) {
   const key = id + (audio ? ":a" : "");
+  if (playsLocal(id)) return;
   if (audio) queueHeads([id], true); // Safari: la que estás tocando, la primera
   if (prefetched.has(key)) return;
   prefetched.add(key);
@@ -631,7 +829,12 @@ function clearQueue() {
 }
 $("#btn-clear-queue").onclick = clearQueue;
 
-// Al tocar una canción se empieza a preparar ya (antes de levantar el dedo)
+// Al tocar una canción se empieza a preparar ya (antes de levantar el dedo)... salvo que el
+// dedo se mueva: entonces estás desplazando la lista y no hay que pedir nada (cada petición
+// de más es una razón para que YouTube desconfíe del servidor).
+let touchPending = null; // {id, x, y, timer}
+function touchCancel() { if (touchPending) { clearTimeout(touchPending.timer); touchPending = null; } }
+function touchFire() { if (touchPending) { const id = touchPending.id; touchCancel(); prefetch(id, true); } }
 for (const [id, mode] of [["#results", "results"], ["#queue", "queue"], ["#favs", "favs"], ["#pl-tracks", "pl"]]) {
   $(id).addEventListener("pointerdown", (e) => {
     if (e.target.closest(".actions")) return;
@@ -639,9 +842,17 @@ for (const [id, mode] of [["#results", "results"], ["#queue", "queue"], ["#favs"
     if (!li) return;
     const list = listFor(mode);
     const t = list[+li.dataset.i];
-    if (t) prefetch(t.id, true);
+    if (!t) return;
+    if (e.pointerType === "mouse") return prefetch(t.id, true); // con ratón, pulsar es pulsar
+    touchCancel();
+    touchPending = { id: t.id, x: e.clientX, y: e.clientY, timer: setTimeout(touchFire, 80) };
   }, { passive: true });
 }
+document.addEventListener("pointermove", (e) => {
+  if (touchPending && (Math.abs(e.clientX - touchPending.x) > 8 || Math.abs(e.clientY - touchPending.y) > 8)) touchCancel();
+}, { passive: true });
+document.addEventListener("pointercancel", touchCancel, { passive: true }); // el navegador empieza a desplazar
+document.addEventListener("pointerup", touchFire, { passive: true });        // toque rápido: ya es seguro
 
 // Pestañas
 document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => {
