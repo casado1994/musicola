@@ -842,8 +842,60 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && audio.paused) warmCurrent();
 });
 
-// Arranque: restaura la última canción (sin reproducir automáticamente)
-if (current()) { playIndex(state.index, false); warmCurrent(); }
+// ---------- Seguir donde ibas ----------
+// En el iPhone, al tocar el reproductor de la pantalla de bloqueo, iOS a veces abre la web desde
+// cero. Se guarda la canción, el segundo y si estaba sonando, y al abrir se sigue desde ahí.
+let pendingResume = null; // {id, t}
+function savePosition() {
+  const t = current();
+  if (!t || pendingResume) return; // aún no se ha recuperado la posición guardada
+  save("pos", { id: t.id, t: Math.floor(audio.currentTime || 0), playing: !audio.paused, at: Date.now() });
+}
+let lastPosSave = 0;
+audio.addEventListener("timeupdate", () => {
+  if (Date.now() - lastPosSave > 3000) { lastPosSave = Date.now(); savePosition(); }
+});
+for (const ev of ["pause", "playing"]) audio.addEventListener(ev, savePosition);
+addEventListener("pagehide", savePosition);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") savePosition(); });
+audio.addEventListener("loadedmetadata", () => {
+  const p = pendingResume;
+  if (!p || !current() || current().id !== p.id) return;
+  pendingResume = null;
+  if (p.t > 2 && p.t < (audio.duration || Infinity) - 3) { try { audio.currentTime = p.t; } catch {} }
+});
+// ¿Sigue abierta otra copia de la web y sonando? (para no poner la música dos veces)
+const peers = "BroadcastChannel" in window ? new BroadcastChannel("musicola") : null;
+if (peers) peers.onmessage = (e) => { if (e.data === "¿suena?" && !audio.paused) peers.postMessage("suena"); };
+function otherCopyPlaying() {
+  return new Promise((res) => {
+    if (!peers) return res(false);
+    const on = (e) => { if (e.data === "suena") { peers.removeEventListener("message", on); res(true); } };
+    peers.addEventListener("message", on);
+    peers.postMessage("¿suena?");
+    setTimeout(() => { peers.removeEventListener("message", on); res(false); }, 300);
+  });
+}
+
+// Arranque: restaura la última canción donde iba
+if (current()) {
+  const pos = load("pos", null);
+  const same = pos && pos.id === current().id;
+  if (same && pos.t > 2) {
+    pendingResume = { id: pos.id, t: pos.t };
+    $("#t-cur").textContent = fmt(pos.t);
+  }
+  playIndex(state.index, false);
+  warmCurrent();
+  // Estaba sonando hace poco: se reanuda sola (si iOS lo permite; si no, basta con tocar ▶)
+  if (same && pos.playing && Date.now() - pos.at < 15 * 60 * 1000) {
+    otherCopyPlaying().then((busy) => {
+      if (busy || !audio.paused || !current() || current().id !== pos.id) return;
+      playIndex(state.index);
+      audio.play().catch(() => { setLoading(false); setStatus("Toca ▶ para seguir donde lo dejaste"); });
+    });
+  }
+}
 {
   const sharedId = SHARED_ID;
   if (sharedId && /^[\w-]{11}$/.test(sharedId)) {
