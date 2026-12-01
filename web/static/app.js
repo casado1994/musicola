@@ -221,20 +221,43 @@ async function pumpHeads() {
   headBusy = false;
 }
 
-// --- Reproducción ---
-let mse = null; // sesión de la canción que suena con este motor
+// --- Reproducción continua ---
+// El reproductor de Safari NO se reinicia al cambiar de canción: todas las canciones entran en
+// la misma «cinta» (Media Source) una detrás de otra y la web salta a la nueva. Así:
+//  - el cambio es casi inmediato (no hay que volver a cargar el reproductor);
+//  - el reproductor nunca se para, de modo que iOS no da la reproducción por terminada (con el
+//    iPhone bloqueado o en CarPlay se perdía la canción en ese hueco);
+//  - al acabar una canción, la siguiente de la cola ya está pegada detrás: suena sin hueco.
+// Cada canción ocupa un tramo de la cinta que empieza en «base»; la web muestra los tiempos
+// relativos a ese tramo (pos(), dur(), setPos()).
+let mse = null;   // la cinta: {ms, sb, url, segs, cur, dead}
+let switchSeq = 0;
 function mseWanted(t) {
   return USE_MSE && !mseOff && !mseFailed.has(t.id) && !(t.duration > MSE_MAX_SECS);
+}
+function liveUsable() {
+  return !!(mse && !mse.dead && mse.sb && mse.ms.readyState !== "closed" && audio.getAttribute("src") === mse.url);
 }
 function mseStop() {
   if (!mse) return;
   const s = mse; mse = null;
   s.dead = true;
-  s.ctrl.abort();
+  for (const g of s.segs) g.ctrl.abort();
   clearTimeout(s.watchdog);
   setTimeout(() => URL.revokeObjectURL(s.url), 1000);
 }
-function mseAppend(s, sb, buf) {
+// Tiempos de la canción actual (en la cinta, relativos a su tramo)
+const curSeg = () => (mse && !mse.dead ? mse.cur : null);
+function pos() { const g = curSeg(); return Math.max(0, (audio.currentTime || 0) - (g ? g.start : 0)); }
+function dur() {
+  const g = curSeg();
+  if (g) return g.dur || 0;
+  return isFinite(audio.duration) ? audio.duration : 0;
+}
+function setPos(x) { const g = curSeg(); try { audio.currentTime = (g ? g.start : 0) + Math.max(0, x); } catch {} }
+
+const sbIdle = (sb) => sb.updating ? new Promise((res) => sb.addEventListener("updateend", res, { once: true })) : Promise.resolve();
+function mseAppend(sb, buf) {
   return new Promise((res, rej) => {
     const done = () => { sb.removeEventListener("updateend", done); sb.removeEventListener("error", bad); res(); };
     const bad = () => { sb.removeEventListener("updateend", done); sb.removeEventListener("error", bad); rej(new Error("append")); };
@@ -242,81 +265,225 @@ function mseAppend(s, sb, buf) {
     try { sb.appendBuffer(buf); } catch (e) { sb.removeEventListener("updateend", done); sb.removeEventListener("error", bad); rej(e); }
   });
 }
-async function mseAppendSafe(s, sb, buf) {
+async function sbRemove(s, a, b) {
+  if (s.dead || b - a < 0.5) return;
+  await sbIdle(s.sb);
+  if (s.dead) return;
+  await new Promise((res) => { s.sb.addEventListener("updateend", res, { once: true }); try { s.sb.remove(a, b); } catch { res(); } });
+}
+// Entrega un trozo de la canción g a la cinta (en su tramo)
+async function segAppend(s, g, buf) {
   for (let tries = 0; ; tries++) {
-    try { return await mseAppend(s, sb, buf); }
-    catch (e) {
+    await sbIdle(s.sb);
+    if (s.dead || g.dead) return;
+    try {
+      if (s.sb.timestampOffset !== g.base) s.sb.timestampOffset = g.base;
+      return await mseAppend(s.sb, buf);
+    } catch (e) {
       // Memoria llena: se libera lo ya escuchado y se espera a que avance la canción
-      if (e.name !== "QuotaExceededError" || tries > 60 || s.dead) throw e;
+      if (e.name !== "QuotaExceededError" || tries > 60 || s.dead || g.dead) throw e;
       const cut = audio.currentTime - 20;
-      if (cut > 1 && !sb.updating) {
-        await new Promise((res) => { sb.addEventListener("updateend", res, { once: true }); try { sb.remove(0, cut); } catch { res(); } });
-      }
+      if (cut > 1) await sbRemove(s, 0, cut);
       await new Promise((res) => setTimeout(res, 4000));
     }
   }
 }
-async function mseRun(s, t) {
-  const sb = s.ms.addSourceBuffer(MSE_MIME);
-  if (t.duration > 0) { try { s.ms.duration = t.duration; } catch {} }
-  diagMark("fuente_abierta");
+function bufferedEnd(s) {
+  const b = s.sb.buffered;
+  return b.length ? b.end(b.length - 1) : 0;
+}
+// Comienzo real del audio de un tramo (puede empezar unas centésimas después de su base)
+function segStart(s, g) {
+  const b = s.sb.buffered;
+  for (let i = 0; i < b.length; i++) if (b.end(i) > g.base + 0.05) return Math.max(b.start(i), g.base);
+  return g.base;
+}
+function growDuration(s, upTo) {
+  if (s.ms.readyState !== "open" || s.sb.updating) return;
+  try { if (!(s.ms.duration >= upTo)) s.ms.duration = upTo; } catch {}
+}
+function openLive() {
+  return new Promise((resolve, reject) => {
+    const s = { ms: new MseSource(), segs: [], cur: null, dead: false };
+    audio.disableRemotePlayback = true; // requisito de Safari para este modo
+    s.url = URL.createObjectURL(s.ms);
+    s.ms.addEventListener("sourceopen", () => {
+      clearTimeout(s.watchdog);
+      try {
+        s.sb = s.ms.addSourceBuffer(MSE_MIME);
+        s.sb.mode = "segments";
+        s.ms.duration = 3600;
+        resolve(s);
+      } catch (e) { reject(e); }
+    }, { once: true });
+    // Si Safari no abre la fuente (versión sin soporte real), se vuelve al método anterior
+    s.watchdog = setTimeout(() => reject(new Error("la fuente no se abrió")), 2500);
+    mse = s;
+    audio.src = s.url;
+  });
+}
+const properMute = () => (IS_TOUCH ? false : (volume.muted || volume.level === 0));
+
+// Pone la canción t en la cinta. join=true: va pegada detrás de la actual (sin saltar).
+async function liveLoad(s, t, token, join = false) {
+  const prevSeg = s.cur;
+  const g = { id: t.id, base: 0, start: 0, dur: t.duration || 0, ctrl: new AbortController(), done: false, end: 0, dead: false };
+  if (!join) for (const o of s.segs) { if (!o.done) { o.ctrl.abort(); o.dead = true; } }
   const head = await getHead(t.id);
-  diagMark("principio_listo");
-  if (s.dead) return;
+  if (!join) diagMark("principio_listo");
+  if (s.dead || (!join && token !== switchSeq)) return;
   if (head.mime !== "audio/mp4" || !head.total) throw new Error("formato no compatible");
   if (head.total > MSE_MAX_BYTES) throw new Error("demasiado larga");
-  await mseAppendSafe(s, sb, head.buf);
-  diagMark("principio_entregado");
-  s.started = true;
-  // Con el principio ya entregado, Safari debería poder sonar enseguida; si no, método anterior
-  s.watchdog = setTimeout(() => { if (audio.readyState < 2) mseFail(s, "no arrancó con los datos entregados"); }, 5000);
-  let pos = head.buf.byteLength, errors = 0;
-  while (pos < head.total && !s.dead) {
-    const end = Math.min(pos + MSE_CHUNK, head.total) - 1;
+  await sbIdle(s.sb);
+  if (s.dead || (!join && token !== switchSeq)) return;
+  if (join) {
+    if (!prevSeg || !prevSeg.done || s.cur !== prevSeg) return;
+    g.base = prevSeg.end;
+  } else {
+    try { s.sb.abort(); } catch {}
+    // Más allá de todo lo que hay en la cinta: no se mezcla con la canción anterior
+    g.base = Math.ceil(Math.max(bufferedEnd(s), audio.currentTime || 0)) + 1;
+  }
+  growDuration(s, g.base + (g.dur || 600) + 60);
+  s.segs.push(g);
+  await segAppend(s, g, head.buf);
+  if (s.dead || g.dead) return;
+  g.start = segStart(s, g);
+  if (!join) {
+    diagMark("principio_entregado");
+    s.cur = g;
+    const resume = pendingResume && pendingResume.id === t.id ? pendingResume.t : 0;
+    pendingResume = null;
+    // Sin recargar el reproductor no hay evento «playing»: para /debug cuenta el salto ya hecho
+    audio.addEventListener("seeked", () => { if (!audio.paused) diagMark("playing"); }, { once: true });
+    audio.currentTime = g.start + 0.01 + (resume > 2 && (!g.dur || resume < g.dur - 3) ? resume : 0);
+    if (audio.paused) audio.play().catch(() => {});
+    onSegmentShown(s, g);
+    // Lo de antes ya no se va a oír: fuera de la cinta
+    sbRemove(s, 0, g.base - 0.2);
+    s.segs = s.segs.filter((x) => x === g);
+  }
+  liveFetchRest(s, g, head).catch((e) => { if (!g.dead && !s.dead && s.cur === g) mseFail(e && e.message || e); });
+}
+// El resto de la canción, a trozos, mientras suena
+async function liveFetchRest(s, g, head) {
+  let p = head.buf.byteLength, errors = 0;
+  while (p < head.total && !s.dead && !g.dead) {
+    const end = Math.min(p + MSE_CHUNK, head.total) - 1;
     let buf;
     try {
-      const r = await fetch(withToken(`/api/stream/${t.id}`), { headers: { Range: `bytes=${pos}-${end}` }, signal: s.ctrl.signal });
+      const r = await fetch(withToken(`/api/stream/${g.id}`), { headers: { Range: `bytes=${p}-${end}` }, signal: g.ctrl.signal });
       if (!r.ok) throw new Error(`error ${r.status}`);
       buf = await r.arrayBuffer();
       if (!buf.byteLength) throw new Error("vacío");
       errors = 0;
     } catch (e) {
-      if (s.dead) return;
+      if (s.dead || g.dead) return;
       if (++errors > 6) throw e; // sin red un buen rato
       await new Promise((res) => setTimeout(res, 1500 * errors));
       continue;
     }
-    if (s.dead) return;
-    await mseAppendSafe(s, sb, buf);
-    pos += buf.byteLength;
+    if (s.dead || g.dead) return;
+    await segAppend(s, g, buf);
+    p += buf.byteLength;
   }
-  if (!s.dead && s.ms.readyState === "open") { try { s.ms.endOfStream(); } catch {} }
+  if (s.dead || g.dead) return;
+  // Completa: se sabe dónde acaba exactamente
+  const b = s.sb.buffered;
+  for (let i = 0; i < b.length; i++) if (b.start(i) <= g.start + 0.5 && b.end(i) > g.start) g.end = b.end(i);
+  if (!g.end) g.end = g.start + (g.dur || 0);
+  g.dur = g.end - g.start;
+  g.done = true;
+  if (s.cur === g) { updateDurationUI(); joinNext(s); }
 }
-function mseFail(s, why) {
-  if (s.dead || mse !== s) return;
+// La siguiente de la cola, si el orden es fijo
+function nextInLine() {
+  if (state.shuffle || state.repeat === "one") return null;
+  let i = state.index + 1;
+  if (i >= state.queue.length) { if (state.repeat !== "all" || !state.queue.length) return null; i = 0; }
+  const t = state.queue[i];
+  return t && t.id !== (current() && current().id) && mseWanted(t) ? t : null;
+}
+// …se pega detrás de la actual para que suene sin hueco
+function joinNext(s) {
+  const g = s.cur;
+  if (!g || !g.done || s.segs.some((x) => x.base > g.base)) return;
+  const t = nextInLine();
+  if (!t) return;
+  liveLoad(s, t, switchSeq, true).catch(() => {});
+}
+function onSegmentShown(s, g) {
+  updateDurationUI();
+  if (navigator.mediaSession && navigator.mediaSession.setPositionState && g.dur) {
+    try { navigator.mediaSession.setPositionState({ duration: g.dur, position: 0, playbackRate: 1 }); } catch {}
+  }
+}
+// Vigila la cinta: paso a la canción pegada detrás y final de canción
+function liveTick() {
+  const s = mse;
+  if (!s || s.dead || !s.cur) return;
+  const g = s.cur, now = audio.currentTime;
+  const n = s.segs.find((x) => x.base > g.base && x.start && now >= x.start - 0.05);
+  if (n) {
+    const i = state.queue.findIndex((q, k) => q.id === n.id && k !== state.index);
+    if (i < 0) { next(true); return; } // la cola ha cambiado: se sigue con la que toque
+    s.cur = n;
+    s.segs = s.segs.filter((x) => x.base >= n.base);
+    state.index = i;
+    if (state.radio) state.played = [...state.played.filter((id) => id !== n.id), n.id].slice(-200);
+    updateMediaSession(current());
+    persist(); renderAll(); prefetchNext();
+    onSegmentShown(s, n);
+    sbRemove(s, 0, n.base - 0.2);
+    if (n.done) joinNext(s);
+    return;
+  }
+  // Final de la canción sin nada detrás (aleatorio, repetir una, radio, fin de la cola)
+  if (g.done && now >= g.end - 0.25 && !s.ending) {
+    s.ending = true;
+    setTimeout(() => { if (mse === s) s.ending = false; }, 3000);
+    next(true);
+  }
+}
+async function liveSwitch(t) {
+  const token = ++switchSeq;
+  const wasPlaying = liveUsable() && !audio.paused;
+  // Mientras llega la canción nueva, la anterior sigue sonando en silencio (el reproductor no se para)
+  if (wasPlaying) { audio.muted = true; setTimeout(() => { if (token === switchSeq) audio.muted = properMute(); }, 8000); }
+  try {
+    if (!liveUsable()) { mseStop(); await openLive(); }
+    diagMark("fuente_abierta");
+    const s = mse;
+    if (token !== switchSeq || !s || s.dead) return;
+    await liveLoad(s, t, token);
+    if (wasPlaying && token === switchSeq) {
+      const unmute = () => { if (token === switchSeq) audio.muted = properMute(); };
+      audio.addEventListener("seeked", () => setTimeout(unmute, 40), { once: true });
+      setTimeout(unmute, 1500);
+    }
+  } catch (e) {
+    if (token === switchSeq) { audio.muted = properMute(); mseFail(e && e.message || e); }
+  }
+}
+function mseFail(why) {
+  const s = mse;
+  if (!s) return;
   console.warn("[musicola] motor instantáneo:", why);
-  mseFailed.add(s.id);
+  const t = current();
+  const at = s.cur && t && s.cur.id === t.id ? pos() : 0;
+  if (t) mseFailed.add(t.id);
   if (++mseFails >= 3) mseOff = true;
-  const pos = s.started ? audio.currentTime : 0;
   mseStop();
   // Esta canción sigue con el método anterior, desde donde iba
-  if (current() && current().id === s.id) {
+  if (t) {
     playIndex(state.index);
-    if (pos > 2) audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = pos; } catch {} }, { once: true });
+    if (at > 2) audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = at; } catch {} }, { once: true });
   }
 }
-function mseStart(t) {
-  mseStop();
-  const s = mse = { id: t.id, ms: new MseSource(), ctrl: new AbortController(), dead: false, started: false };
-  audio.disableRemotePlayback = true; // requisito de Safari para este modo
-  s.url = URL.createObjectURL(s.ms);
-  s.ms.addEventListener("sourceopen", () => {
-    clearTimeout(s.watchdog);
-    mseRun(s, t).catch((e) => mseFail(s, e && e.message || e));
-  }, { once: true });
-  // Si Safari no abre la fuente (versión sin soporte real), se vuelve al método anterior
-  s.watchdog = setTimeout(() => mseFail(s, "la fuente no se abrió"), 2500);
-  audio.src = s.url;
+function updateDurationUI() {
+  const d = dur();
+  $("#seek").max = Math.floor(d || 0);
+  $("#t-dur").textContent = fmt(d);
 }
 
 function playIndex(i, autoplay = true) {
@@ -330,10 +497,14 @@ function playIndex(i, autoplay = true) {
   // sonar algo, así que aquí no se para la canción actual (cutCleanly) ni se usa el motor
   // instantáneo (necesita que la página siga despierta para ir entregando el audio): se usa el
   // reproductor nativo de Safari, que iOS sí deja cambiar de canción en segundo plano.
+  // Con la cinta ya en marcha, la canción nueva entra en ella también en segundo plano: el
+  // reproductor no se para y iOS no pierde la reproducción.
   const background = document.visibilityState === "hidden";
-  if (autoplay && !background) cutCleanly();
-  if (autoplay && !background && mseWanted(t)) mseStart(t);
-  else { mseStop(); audio.disableRemotePlayback = false; audio.src = audioUrl(t.id); }
+  if (autoplay && mseWanted(t) && (liveUsable() || !background)) liveSwitch(t);
+  else {
+    if (autoplay && !background) cutCleanly();
+    mseStop(); audio.disableRemotePlayback = false; audio.src = audioUrl(t.id);
+  }
   if (autoplay) { setLoading(true); audio.play().catch((e) => { if (e && e.name === "NotAllowedError") setLoading(false); }); }
   updateMediaSession(t);
   persist(); renderAll();
@@ -366,7 +537,7 @@ function playNow(track) {
 }
 function next(auto = false) {
   if (!state.queue.length) return;
-  if (auto && state.repeat === "one") { audio.currentTime = 0; audio.play(); return; }
+  if (auto && state.repeat === "one") { setPos(0); audio.play(); return; }
   let i;
   if (state.shuffle && state.queue.length > 1) {
     do { i = Math.floor(Math.random() * state.queue.length); } while (i === state.index);
@@ -384,7 +555,7 @@ function next(auto = false) {
   playIndex(i);
 }
 function prev() {
-  if (audio.currentTime > 3 || state.index <= 0) { audio.currentTime = 0; return; }
+  if (pos() > 3 || state.index <= 0) { setPos(0); return; }
   playIndex(state.index - 1);
 }
 function togglePlay() {
@@ -422,12 +593,12 @@ function setupMediaButtons() {
   set("pause", () => audio.pause());
   set("previoustrack", () => prev());
   set("nexttrack", () => next());
-  set("seekto", (d) => { audio.currentTime = d.seekTime; });
+  set("seekto", (d) => setPos(d.seekTime));
   // En móvil (iPhone, CarPlay, Android) los botones de ±10 s sustituyen a «anterior / siguiente»:
   // solo se dejan en escritorio, donde no molestan.
   const mobile = IS_APPLE_WEBKIT || matchMedia("(hover: none) and (pointer: coarse)").matches;
-  set("seekbackward", mobile ? null : (d) => { audio.currentTime -= d.seekOffset || 10; });
-  set("seekforward", mobile ? null : (d) => { audio.currentTime += d.seekOffset || 10; });
+  set("seekbackward", mobile ? null : (d) => setPos(pos() - (d.seekOffset || 10)));
+  set("seekforward", mobile ? null : (d) => setPos(pos() + (d.seekOffset || 10)));
 }
 setupMediaButtons();
 
@@ -454,27 +625,30 @@ audio.addEventListener("playing", () => {
   if (state.radio) extendRadio();
   prefetchNext();
 });
-audio.addEventListener("ended", () => next(true));
+audio.addEventListener("ended", () => { if (!mse) next(true); });
+audio.addEventListener("waiting", () => liveTick());
 audio.addEventListener("loadedmetadata", () => {
-  $("#seek").max = Math.floor(audio.duration || 0);
-  $("#t-dur").textContent = fmt(audio.duration);
+  if (mse && mse.cur) return; // la cinta: la duración es la de la canción, no la del reproductor
+  updateDurationUI();
 });
 audio.addEventListener("timeupdate", () => {
-  if (!seeking) $("#seek").value = Math.floor(audio.currentTime);
-  $("#t-cur").textContent = fmt(audio.currentTime);
-  if ("mediaSession" in navigator && audio.duration && navigator.mediaSession.setPositionState) {
-    try { navigator.mediaSession.setPositionState({ duration: audio.duration, position: audio.currentTime, playbackRate: audio.playbackRate }); } catch {}
+  liveTick();
+  const d = dur(), p = Math.min(pos(), d || Infinity);
+  if (!seeking) $("#seek").value = Math.floor(p);
+  $("#t-cur").textContent = fmt(p);
+  if ("mediaSession" in navigator && d && navigator.mediaSession.setPositionState) {
+    try { navigator.mediaSession.setPositionState({ duration: d, position: p, playbackRate: audio.playbackRate || 1 }); } catch {}
   }
 });
 let errorStreak = 0;
 audio.addEventListener("playing", () => { errorStreak = 0; setStatus(""); if (mse) mseFails = 0; });
 audio.addEventListener("durationchange", () => {
+  if (mse && mse.cur) return;
   if (!isFinite(audio.duration)) return;
-  $("#seek").max = Math.floor(audio.duration || 0);
-  $("#t-dur").textContent = fmt(audio.duration);
+  updateDurationUI();
 });
 audio.addEventListener("error", async () => {
-  if (mse) { mseFail(mse, "error del reproductor"); return; } // reintenta con el método anterior
+  if (mse) { mseFail("error del reproductor"); return; } // reintenta con el método anterior
   setLoading(false);
   const t = current();
   if (!t) return;
@@ -565,7 +739,7 @@ function prefetch(id, audio = false) {
   fetch(withToken(`/api/prefetch/${id}${audio ? "?audio=1" : ""}`)).catch(() => {});
 }
 $("#seek").addEventListener("input", () => { seeking = true; $("#t-cur").textContent = fmt(+$("#seek").value); });
-$("#seek").addEventListener("change", () => { audio.currentTime = +$("#seek").value; seeking = false; });
+$("#seek").addEventListener("change", () => { setPos(+$("#seek").value); seeking = false; });
 
 // ---------- Controles ----------
 $("#btn-play").onclick = togglePlay;
@@ -828,8 +1002,8 @@ applyVolume();
 document.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT") return;
   if (e.code === "Space") { e.preventDefault(); togglePlay(); }
-  else if (e.key === "ArrowRight") audio.currentTime += 10;
-  else if (e.key === "ArrowLeft") audio.currentTime -= 10;
+  else if (e.key === "ArrowRight") setPos(pos() + 10);
+  else if (e.key === "ArrowLeft") setPos(pos() - 10);
   else if (e.key === "ArrowUp") { e.preventDefault(); setVolume(volume.level + 0.05); }
   else if (e.key === "ArrowDown") { e.preventDefault(); setVolume(volume.level - 0.05); }
   else if (e.key === "m" || e.key === "M") $("#btn-mute").click();
@@ -857,7 +1031,7 @@ let pendingResume = null; // {id, t}
 function savePosition() {
   const t = current();
   if (!t || pendingResume) return; // aún no se ha recuperado la posición guardada
-  save("pos", { id: t.id, t: Math.floor(audio.currentTime || 0), playing: !audio.paused, at: Date.now() });
+  save("pos", { id: t.id, t: Math.floor(pos()), playing: !audio.paused, at: Date.now() });
 }
 let lastPosSave = 0;
 audio.addEventListener("timeupdate", () => {
@@ -868,9 +1042,9 @@ addEventListener("pagehide", savePosition);
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") savePosition(); });
 audio.addEventListener("loadedmetadata", () => {
   const p = pendingResume;
-  if (!p || !current() || current().id !== p.id) return;
+  if (mse || !p || !current() || current().id !== p.id) return; // con la cinta la coloca liveLoad
   pendingResume = null;
-  if (p.t > 2 && p.t < (audio.duration || Infinity) - 3) { try { audio.currentTime = p.t; } catch {} }
+  if (p.t > 2 && p.t < (dur() || Infinity) - 3) setPos(p.t);
 });
 // ¿Sigue abierta otra copia de la web y sonando? (para no poner la música dos veces)
 const peers = "BroadcastChannel" in window ? new BroadcastChannel("musicola") : null;
@@ -887,18 +1061,18 @@ function otherCopyPlaying() {
 
 // Arranque: restaura la última canción donde iba
 if (current()) {
-  const pos = load("pos", null);
-  const same = pos && pos.id === current().id;
-  if (same && pos.t > 2) {
-    pendingResume = { id: pos.id, t: pos.t };
-    $("#t-cur").textContent = fmt(pos.t);
+  const saved = load("pos", null);
+  const same = saved && saved.id === current().id;
+  if (same && saved.t > 2) {
+    pendingResume = { id: saved.id, t: saved.t };
+    $("#t-cur").textContent = fmt(saved.t);
   }
   playIndex(state.index, false);
   warmCurrent();
   // Estaba sonando hace poco: se reanuda sola (si iOS lo permite; si no, basta con tocar ▶)
-  if (same && pos.playing && Date.now() - pos.at < 15 * 60 * 1000) {
+  if (same && saved.playing && Date.now() - saved.at < 15 * 60 * 1000) {
     otherCopyPlaying().then((busy) => {
-      if (busy || !audio.paused || !current() || current().id !== pos.id) return;
+      if (busy || !audio.paused || !current() || current().id !== saved.id) return;
       playIndex(state.index);
       audio.play().catch(() => { setLoading(false); setStatus("Toca ▶ para seguir donde lo dejaste"); });
     });
