@@ -317,8 +317,13 @@ function playIndex(i, autoplay = true) {
   if (autoplay) diagStart(t);
   // Al restaurar la última canción no se descarga nada hasta pulsar play
   audio.preload = autoplay ? "auto" : "none";
-  if (autoplay) cutCleanly();
-  if (autoplay && mseWanted(t)) mseStart(t);
+  // Pantalla bloqueada / CarPlay / otra app delante: iOS duerme la página en cuanto deja de
+  // sonar algo, así que aquí no se para la canción actual (cutCleanly) ni se usa el motor
+  // instantáneo (necesita que la página siga despierta para ir entregando el audio): se usa el
+  // reproductor nativo de Safari, que iOS sí deja cambiar de canción en segundo plano.
+  const background = document.visibilityState === "hidden";
+  if (autoplay && !background) cutCleanly();
+  if (autoplay && !background && mseWanted(t)) mseStart(t);
   else { mseStop(); audio.disableRemotePlayback = false; audio.src = audioUrl(t.id); }
   if (autoplay) { setLoading(true); audio.play().catch((e) => { if (e && e.name === "NotAllowedError") setLoading(false); }); }
   updateMediaSession(t);
