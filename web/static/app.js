@@ -617,6 +617,7 @@ audio.addEventListener("play", () => { if (!loading) $("#btn-play").innerHTML = 
 audio.addEventListener("pause", () => { if (!loading) $("#btn-play").innerHTML = icon("play"); });
 audio.addEventListener("loadstart", () => { if (audio.getAttribute("src")) setLoading(!audio.paused || audio.autoplay); });
 audio.addEventListener("waiting", () => setLoading(true));
+audio.addEventListener("seeked", () => { if (!audio.paused && audio.readyState >= 3) { setLoading(false); setStatus(""); } });
 audio.addEventListener("playing", () => {
   setLoading(false);
   setupMediaButtons(); // iOS: asegura ⏮ ⏭ en la pantalla de bloqueo una vez que suena
@@ -631,7 +632,13 @@ audio.addEventListener("loadedmetadata", () => {
   if (mse && mse.cur) return; // la cinta: la duración es la de la canción, no la del reproductor
   updateDurationUI();
 });
+// Con el reproductor continuo no hay evento «playing» al cambiar de canción (nunca se para):
+// el «cargando» se quita en cuanto la canción avanza de verdad.
+let lastTick = 0;
 audio.addEventListener("timeupdate", () => {
+  const now = audio.currentTime;
+  if (loading && !audio.paused && audio.readyState >= 3 && now > lastTick && now - lastTick < 1) { setLoading(false); setStatus(""); }
+  lastTick = now;
   liveTick();
   const d = dur(), p = Math.min(pos(), d || Infinity);
   if (!seeking) $("#seek").value = Math.floor(p);
