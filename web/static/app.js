@@ -153,7 +153,10 @@ function audioUrl(id) {
 // canción vuelve sola al método anterior (HLS). Chrome y demás no usan nada de esto.
 //   ?motor=hls  -> desactivarlo en este dispositivo      ?motor=auto -> volver a lo normal
 const MSE_MIME = 'audio/mp4; codecs="mp4a.40.2"';
-const MSE_HEAD = 256 * 1024;     // principio que se guarda por adelantado (~15 s de música)
+// Principio que se guarda por adelantado: ~32 s de música. Safari no empieza a sonar hasta
+// tener 20-30 s en el buffer; con menos esperaba al siguiente trozo (~1 s al pasar de canción).
+// El servidor guarda justo estos 512 KB de cada canción, así que salen al instante.
+const MSE_HEAD = 512 * 1024;
 const MSE_CHUNK = 1024 * 1024;   // trozos con los que se baja el resto
 const MSE_MAX_SECS = 20 * 60;    // canciones más largas: método anterior (no caben en memoria)
 const MSE_MAX_BYTES = 30 * 1024 * 1024;
