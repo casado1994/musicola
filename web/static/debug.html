@@ -28,7 +28,7 @@ async function cargar() {
   const r = await fetch("/api/debug" + (token ? "?t=" + encodeURIComponent(token) : ""));
   if (!r.ok) { document.body.insertAdjacentHTML("beforeend", "<p>Error " + r.status + " (¿contraseña?)</p>"); return; }
   const d = await r.json();
-  tabla(document.getElementById("c"), d.reproductor, ["hora", "navegador", "motor", "cancion", "loadstart", "progress", "loadedmetadata", "canplay", "playing", "waiting", "error"]);
+  tabla(document.getElementById("c"), d.reproductor, ["hora", "navegador", "motor", "cancion", "fuente_abierta", "principio_listo", "principio_entregado", "loadstart", "progress", "loadedmetadata", "canplay", "playing", "waiting", "error"]);
   tabla(document.getElementById("s"), d.servidor, ["hora", "navegador", "video", "rango", "guardado_kb", "origen", "espera_ms", "primer_byte_ms", "kb_enviados", "total_ms"]);
 }
 cargar();

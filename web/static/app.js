@@ -116,7 +116,9 @@ function renderAll() {
 let diag = null;
 function diagStart(t) {
   diag = { cancion: t.title.slice(0, 40), t0: performance.now(), ms: {},
-           motor: mseWanted(t) ? (heads.has(t.id) ? "instantáneo (precargada)" : "instantáneo") : USE_HLS && !hlsFailed.has(t.id) ? "hls" : "normal" };
+           motor: document.visibilityState === "hidden" ? "segundo plano" :
+             mseWanted(t) ? (heads.has(t.id) ? (headsDone.has(t.id) ? "instantáneo (precargada)" : "instantáneo (precarga a medias)") : "instantáneo")
+             : USE_HLS && !hlsFailed.has(t.id) ? "hls" : "normal" };
 }
 function diagMark(ev) {
   if (!diag || diag.ms[ev] != null) return;
@@ -175,6 +177,7 @@ const USE_MSE = motorPref !== "hls" && !!MseSource && (IS_APPLE_WEBKIT || motorP
 
 // --- Principios de canción guardados en memoria ---
 const heads = new Map(); // id -> Promise<{buf, total, mime}>
+const headsDone = new Set(); // principios ya descargados del todo
 function getHead(id) {
   let p = heads.get(id);
   if (p) { heads.delete(id); heads.set(id, p); return p; } // se marca como usado hace poco
@@ -187,9 +190,9 @@ function getHead(id) {
       : (r.status === 200 ? buf.byteLength : 0);
     return { buf, total, mime: (r.headers.get("content-type") || "").split(";")[0].trim() };
   })();
-  p.catch(() => { if (heads.get(id) === p) heads.delete(id); });
+  p.then(() => headsDone.add(id), () => { if (heads.get(id) === p) heads.delete(id); headsDone.delete(id); });
   heads.set(id, p);
-  while (heads.size > 14) heads.delete(heads.keys().next().value);
+  while (heads.size > 14) { const old = heads.keys().next().value; heads.delete(old); headsDone.delete(old); }
   return p;
 }
 // Cola de precarga: de una en una, para no saturar ni al móvil ni al servidor
@@ -256,11 +259,14 @@ async function mseAppendSafe(s, sb, buf) {
 async function mseRun(s, t) {
   const sb = s.ms.addSourceBuffer(MSE_MIME);
   if (t.duration > 0) { try { s.ms.duration = t.duration; } catch {} }
+  diagMark("fuente_abierta");
   const head = await getHead(t.id);
+  diagMark("principio_listo");
   if (s.dead) return;
   if (head.mime !== "audio/mp4" || !head.total) throw new Error("formato no compatible");
   if (head.total > MSE_MAX_BYTES) throw new Error("demasiado larga");
   await mseAppendSafe(s, sb, head.buf);
+  diagMark("principio_entregado");
   s.started = true;
   // Con el principio ya entregado, Safari debería poder sonar enseguida; si no, método anterior
   s.watchdog = setTimeout(() => { if (audio.readyState < 2) mseFail(s, "no arrancó con los datos entregados"); }, 5000);
@@ -531,9 +537,11 @@ $("#btn-radio").onclick = () => {
 
 // Prepara la siguiente canción en el servidor mientras suena la actual
 function prefetchNext() {
-  // Las dos siguientes de la cola
-  // Las dos siguientes: el servidor guarda sus primeros segundos de audio
-  prefetchMany(state.queue.slice(state.index + 1, state.index + 3).map((t) => t.id));
+  // Las dos siguientes de la cola: el servidor guarda sus primeros segundos de audio
+  const ids = state.queue.slice(state.index + 1, state.index + 3).map((t) => t.id);
+  prefetchMany(ids);
+  // Safari: la siguiente (la de ⏭) se guarda ya en el dispositivo, antes que nada
+  if (ids[0] && document.visibilityState !== "hidden") queueHeads([ids[0]], true);
 }
 const prefetched = new Set();
 // Pide al servidor que prepare varias canciones (en ese orden; lo último pedido va primero)
