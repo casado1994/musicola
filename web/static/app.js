@@ -873,6 +873,7 @@ audio.addEventListener("loadedmetadata", () => {
   if (p.t > 2 && p.t < (audio.duration || Infinity) - 3) { try { audio.currentTime = p.t; } catch {} }
 });
 // ¿Sigue abierta otra copia de la web y sonando? (para no poner la música dos veces)
+const IS_STANDALONE_APP = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
 const peers = "BroadcastChannel" in window ? new BroadcastChannel("musicola") : null;
 if (peers) peers.onmessage = (e) => { if (e.data === "¿suena?" && !audio.paused) peers.postMessage("suena"); };
 function otherCopyPlaying() {
@@ -884,6 +885,20 @@ function otherCopyPlaying() {
     setTimeout(() => { peers.removeEventListener("message", on); res(false); }, 300);
   });
 }
+
+// Diagnóstico (/debug): ¿iOS abre una copia nueva de la web o vuelve a la que estaba sonando?
+const INSTANCE = Math.random().toString(36).slice(2, 7);
+function logEvent(evento, extra = {}) {
+  const body = JSON.stringify({ cancion: current() ? current().title.slice(0, 40) : "", motor: `copia ${INSTANCE}`, evento, ...extra });
+  fetch(withToken("/api/debug/client"), { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true }).catch(() => {});
+}
+otherCopyPlaying().then((busy) => logEvent("web abierta", {
+  otra_copia_sonando: busy ? "sí" : "no", modo: IS_STANDALONE_APP ? "app de inicio" : "navegador",
+  segundos_desde_ultimo_guardado: (() => { const p = load("pos", null); return p ? Math.round((Date.now() - p.at) / 1000) : ""; })(),
+}));
+document.addEventListener("visibilitychange", () => {
+  logEvent(document.visibilityState === "visible" ? "vuelve a primer plano" : "pasa a segundo plano", { sonando: audio.paused ? "no" : "sí" });
+});
 
 // Arranque: restaura la última canción donde iba
 if (current()) {
