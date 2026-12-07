@@ -364,12 +364,33 @@ function playNow(track) {
   state.queue.splice(state.index + 1, 0, track);
   playIndex(state.index + 1);
 }
+// Aleatorio: la siguiente se elige POR ADELANTADO (al empezar cada canción) y se prepara como
+// la siguiente de la cola en modo normal. Si se eligiera al pasar, no estaría cargada y, con el
+// iPhone bloqueado, iOS no da tiempo a cargarla desde cero: la música se quedaba parada.
+let shuffleNext = null; // id de la próxima canción aleatoria
+function shuffleIndex() {
+  const q = state.queue;
+  if (q.length < 2) return -1;
+  const cur = current() && current().id;
+  let i = shuffleNext ? q.findIndex((t) => t.id === shuffleNext) : -1;
+  if (i < 0 || q[i].id === cur) {
+    // Mejor una que no haya sonado hace poco
+    const recent = new Set((state.played || []).slice(-Math.min(q.length - 1, 15)));
+    let pool = q.map((t, k) => k).filter((k) => q[k].id !== cur && !recent.has(q[k].id));
+    if (!pool.length) pool = q.map((t, k) => k).filter((k) => q[k].id !== cur);
+    if (!pool.length) return -1;
+    i = pool[Math.floor(Math.random() * pool.length)];
+    shuffleNext = q[i].id;
+  }
+  return i;
+}
 function next(auto = false) {
   if (!state.queue.length) return;
   if (auto && state.repeat === "one") { audio.currentTime = 0; audio.play(); return; }
   let i;
   if (state.shuffle && state.queue.length > 1) {
-    do { i = Math.floor(Math.random() * state.queue.length); } while (i === state.index);
+    i = shuffleIndex();
+    shuffleNext = null;
   } else {
     i = state.index + 1;
     if (i >= state.queue.length) {
@@ -537,8 +558,10 @@ $("#btn-radio").onclick = () => {
 
 // Prepara la siguiente canción en el servidor mientras suena la actual
 function prefetchNext() {
-  // Las dos siguientes de la cola: el servidor guarda sus primeros segundos de audio
-  const ids = state.queue.slice(state.index + 1, state.index + 3).map((t) => t.id);
+  // Las dos siguientes de la cola (en aleatorio, la ya elegida): el servidor guarda sus
+  // primeros segundos de audio
+  const si = state.shuffle ? shuffleIndex() : -1;
+  const ids = si >= 0 ? [state.queue[si].id] : state.queue.slice(state.index + 1, state.index + 3).map((t) => t.id);
   prefetchMany(ids);
   // Safari: la siguiente (la de ⏭) se guarda ya en el dispositivo, antes que nada
   if (ids[0] && document.visibilityState !== "hidden") queueHeads([ids[0]], true);
@@ -571,7 +594,7 @@ $("#seek").addEventListener("change", () => { audio.currentTime = +$("#seek").va
 $("#btn-play").onclick = togglePlay;
 $("#btn-next").onclick = () => next();
 $("#btn-prev").onclick = prev;
-$("#btn-shuffle").onclick = () => { state.shuffle = !state.shuffle; persist(); renderAll(); };
+$("#btn-shuffle").onclick = () => { state.shuffle = !state.shuffle; shuffleNext = null; persist(); renderAll(); prefetchNext(); };
 $("#btn-repeat").onclick = () => {
   state.repeat = { off: "all", all: "one", one: "off" }[state.repeat]; persist(); renderAll();
 };
