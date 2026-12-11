@@ -141,4 +141,93 @@ object DirectYouTube {
         return panel(innertube("www.youtube.com", "next", WEB,
             JSONObject().put("videoId", id).put("playlistId", "RD$id")), id)
     }
+
+    // ---------- Mix de un artista ----------
+    // Igual que la web (/api/artist): si la búsqueda es un artista de YouTube Music, sus canciones
+    // salen de la lista «Canciones» de su página (o del botón «Aleatorio»).
+    data class ArtistMix(val name: String, val thumb: String, val tracks: List<Track>)
+    private data class Artist(val id: String, val name: String, val thumb: String)
+
+    private const val ARTISTS_FILTER = "EgWKAQIgAWoMEA4QChADEAQQCRAF"
+
+    private fun norm(s: String): String =
+        java.text.Normalizer.normalize(s.lowercase(), java.text.Normalizer.Form.NFKD)
+            .replace(Regex("\\p{M}+"), "")
+            .replace(Regex("[^a-z0-9]+"), " ").trim()
+
+    /** ¿La búsqueda es (casi) el nombre del artista? «bad bunny» ~ «Bad Bunny», «rosalia» ~ «ROSALÍA». */
+    private fun sameArtist(query: String, name: String): Boolean {
+        val q = norm(query); val n = norm(name)
+        if (q.isEmpty() || n.isEmpty()) return false
+        if (q == n || q.replace(" ", "") == n.replace(" ", "")) return true
+        val qt = q.split(" ").toSet(); val nt = n.split(" ").toSet()
+        return qt.containsAll(nt) && (qt - nt).size <= 1 && n.length >= 3
+    }
+
+    private fun findArtist(q: String): Artist? {
+        val j = innertube("music.youtube.com", "search", MUSIC,
+            JSONObject().put("query", q).put("params", ARTISTS_FILTER))
+        var found: Artist? = null
+        walk(j) { o ->
+            if (found != null) return@walk
+            val r = o.optJSONObject("musicResponsiveListItemRenderer") ?: return@walk
+            val id = r.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty()
+            if (!id.startsWith("UC")) return@walk
+            val name = text(r.optJSONArray("flexColumns")?.optJSONObject(0)
+                ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.opt("text"))
+            val thumbs = r.optJSONObject("thumbnail")?.optJSONObject("musicThumbnailRenderer")
+                ?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+            val thumb = thumbs?.optJSONObject(thumbs.length() - 1)?.optString("url").orEmpty()
+            found = Artist(id, name, thumb)
+        }
+        return found?.takeIf { sameArtist(q, it.name) }
+    }
+
+    private fun artistSongs(a: Artist): List<Track> {
+        val j = innertube("music.youtube.com", "browse", MUSIC, JSONObject().put("browseId", a.id))
+        val lists = mutableListOf<String>(); val shuffle = mutableListOf<String>(); val shelf = mutableListOf<Track>()
+        walk(j) { o ->
+            o.optJSONObject("musicShelfRenderer")?.let { sh ->
+                val bid = sh.optJSONObject("bottomEndpoint")?.optJSONObject("browseEndpoint")?.optString("browseId")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: sh.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)
+                        ?.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty()
+                if (bid.startsWith("VL")) lists += bid.substring(2)
+                walk(sh.opt("contents")) { x ->
+                    val r = x.optJSONObject("musicResponsiveListItemRenderer") ?: return@walk
+                    val vid = r.optJSONObject("playlistItemData")?.optString("videoId").orEmpty()
+                    val title = text(r.optJSONArray("flexColumns")?.optJSONObject(0)
+                        ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.opt("text"))
+                    if (vid.isNotBlank()) shelf += track(vid, title, a.name, 0)
+                }
+            }
+            o.optJSONObject("watchPlaylistEndpoint")?.optString("playlistId")?.let {
+                if (it.isNotBlank() && !it.startsWith("RDEM")) shuffle += it
+            }
+        }
+        for (pid in lists.take(1) + shuffle.take(1)) {
+            val t = runCatching {
+                panel(innertube("music.youtube.com", "next", MUSIC,
+                    JSONObject().put("playlistId", pid).put("isAudioOnly", true)), "")
+            }.getOrDefault(emptyList())
+            if (t.size >= 5) return t
+        }
+        return shelf
+    }
+
+    private fun byArtist(list: List<Track>, name: String): List<Track> {
+        val n = norm(name)
+        val mine = list.filter { n.isNotEmpty() && norm(it.artist).contains(n) }
+        return if (mine.size >= 5) mine else list
+    }
+
+    /** Si la búsqueda es un artista, sus canciones (en orden aleatorio); si no, null. */
+    @Throws(IOException::class)
+    fun artistMix(q: String): ArtistMix? {
+        val a = findArtist(q) ?: return null
+        var tracks = artistSongs(a)
+        if (tracks.size < 10) tracks = dedupe(tracks + byArtist(runCatching { searchSongs(a.name) }.getOrDefault(emptyList()), a.name))
+        tracks = byArtist(dedupe(tracks), a.name)
+        return if (tracks.size >= 3) ArtistMix(a.name, a.thumb, tracks.shuffled()) else null
+    }
 }

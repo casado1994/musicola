@@ -24,6 +24,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -126,6 +127,34 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     // ---- Búsqueda ----
     private var typingJob: Job? = null
 
+    // ---- Mix de un artista ----
+    /** Si lo buscado es un artista: sus canciones, para el botón «Mix de <artista>». */
+    var artistMix by mutableStateOf<com.musicola.app.data.DirectYouTube.ArtistMix?>(null)
+        private set
+    private var artistJob: Job? = null
+    private var artistQuery = ""
+
+    private fun loadArtistMix(q: String, typing: Boolean) {
+        if (q.equals(artistQuery, ignoreCase = true) && artistMix != null) return
+        artistJob?.cancel()
+        artistJob = viewModelScope.launch {
+            if (typing) delay(1500) // al escribir, solo cuando la búsqueda se queda quieta
+            val mix = withContext(Dispatchers.IO) {
+                runCatching { com.musicola.app.data.DirectYouTube.artistMix(q) }
+                    .onFailure { android.util.Log.w("Musicola", "Mix de artista falló: ${it.message}") }.getOrNull()
+            }
+            artistQuery = q
+            artistMix = mix
+        }
+    }
+
+    fun playArtistMix() {
+        val mix = artistMix ?: return
+        if (radio) toggleRadio() // el mix es solo del artista
+        playList(mix.tracks.shuffled(), 0) // cada vez, un orden distinto
+        message = "Mix de ${mix.name}: ${mix.tracks.size} canciones"
+    }
+
     /** Búsqueda mientras escribes (como Spotify): se lanza al dejar de escribir 0,45 s. */
     fun onQueryChange(value: String) {
         query = value
@@ -146,6 +175,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (!typing) typingJob?.cancel()
         searchJob?.cancel()
+        if (!q.equals(artistQuery, ignoreCase = true)) { artistJob?.cancel(); artistMix = null; artistQuery = "" }
         searchJob = viewModelScope.launch {
             message = null
             if (!typing) results = emptyList() // al escribir, se mantienen los resultados hasta que llegan los nuevos
@@ -153,6 +183,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 results = YouTube.search(q, onlySongs)
                 if (results.isEmpty()) message = "Sin resultados."
+                loadArtistMix(q, typing)
                 prefetchResults(results)
             } catch (e: Exception) {
                 message = "Error al buscar: ${e.message ?: e.javaClass.simpleName}"

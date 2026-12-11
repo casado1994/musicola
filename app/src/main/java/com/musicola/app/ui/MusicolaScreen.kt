@@ -99,6 +99,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
 import coil.compose.AsyncImage
+import androidx.compose.foundation.lazy.item
+import androidx.compose.ui.graphics.Brush
 import com.musicola.app.data.Track
 import kotlinx.coroutines.delay
 
@@ -210,11 +212,38 @@ private fun ResultsList(vm: PlayerViewModel, onAddToList: (Track) -> Unit) {
         return
     }
     LazyColumn(contentPadding = PaddingValues(8.dp)) {
+        vm.artistMix?.let { mix -> item(key = "mix") { ArtistMixCard(mix) { vm.playArtistMix() } } }
         itemsIndexed(vm.results, key = { i, t -> "r$i${t.id}" }) { _, t ->
             TrackRow(t, playing = vm.current?.id == t.id, onClick = { vm.playNow(t) }, onPress = { vm.prefetchOne(t) }) {
                 FavAction(vm, t)
                 TrackMenu(vm, t, onAddToList)
             }
+        }
+    }
+}
+
+/** «Mix de <artista>»: aparece encima de los resultados cuando lo buscado es un artista. */
+@Composable
+private fun ArtistMixCard(mix: com.musicola.app.data.DirectYouTube.ArtistMix, onPlay: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Brush.horizontalGradient(listOf(Accent.copy(alpha = 0.25f), Panel)))
+            .clickable(onClick = onPlay).padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(56.dp).clip(CircleShape).background(Bg), contentAlignment = Alignment.Center) {
+            if (mix.thumb.isNotBlank()) AsyncImage(model = mix.thumb, contentDescription = null,
+                contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            else Icon(Icons.Default.Radio, null, tint = Muted)
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text("Mix de ${mix.name}", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${mix.tracks.size} canciones · orden aleatorio", color = Muted, fontSize = 13.sp)
+        }
+        Box(Modifier.size(44.dp).clip(CircleShape).background(Accent), contentAlignment = Alignment.Center) {
+            Icon(Icons.Default.PlayArrow, "Reproducir el mix", tint = Color.Black)
         }
     }
 }
