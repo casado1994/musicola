@@ -25,6 +25,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.musicola.app.data.DirectYouTube
+import kotlinx.coroutines.withTimeoutOrNull
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -128,31 +130,47 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var typingJob: Job? = null
 
     // ---- Mix de un artista ----
-    /** Si lo buscado es un artista: sus canciones, para el botón «Mix de <artista>». */
-    var artistMix by mutableStateOf<com.musicola.app.data.DirectYouTube.ArtistMix?>(null)
-        private set
-    private var artistJob: Job? = null
-    private var artistQuery = ""
+    // Si lo buscado es un artista, el primer resultado es «Mix de <artista>». Saber si es un
+    // artista es una petición rápida que va a la vez que la búsqueda; sus canciones se cargan
+    // por detrás en cuanto aparece la tarjeta, así al tocarla ya están.
+    data class ArtistCard(val artist: DirectYouTube.Artist, val count: Int? = null)
 
-    private fun loadArtistMix(q: String, typing: Boolean) {
-        if (q.equals(artistQuery, ignoreCase = true) && artistMix != null) return
-        artistJob?.cancel()
-        artistJob = viewModelScope.launch {
-            if (typing) delay(1500) // al escribir, solo cuando la búsqueda se queda quieta
-            val mix = withContext(Dispatchers.IO) {
-                runCatching { com.musicola.app.data.DirectYouTube.artistMix(q) }
-                    .onFailure { android.util.Log.w("Musicola", "Mix de artista falló: ${it.message}") }.getOrNull()
-            }
-            artistQuery = q
-            artistMix = mix
+    var artistCard by mutableStateOf<ArtistCard?>(null)
+        private set
+    private var artistQuery = ""
+    private var mixTracks: kotlinx.coroutines.Deferred<List<Track>>? = null
+    private var mixPlayed = false
+
+    private fun showArtist(q: String, a: DirectYouTube.Artist?) {
+        artistQuery = q
+        if (a == null) { artistCard = null; mixTracks = null; return }
+        if (artistCard?.artist?.id == a.id) return
+        artistCard = ArtistCard(a)
+        mixPlayed = false
+        val job = viewModelScope.async(Dispatchers.IO) { DirectYouTube.artistTracks(a) }
+        mixTracks = job
+        viewModelScope.launch {
+            val n = runCatching { job.await().size }.getOrNull()
+            if (n != null && artistCard?.artist?.id == a.id) artistCard = ArtistCard(a, n)
         }
     }
 
     fun playArtistMix() {
-        val mix = artistMix ?: return
-        if (radio) toggleRadio() // el mix es solo del artista
-        playList(mix.tracks.shuffled(), 0) // cada vez, un orden distinto
-        message = "Mix de ${mix.name}: ${mix.tracks.size} canciones"
+        val card = artistCard ?: return
+        viewModelScope.launch {
+            val a = card.artist
+            val tracks = runCatching {
+                // Cada vez, un orden distinto (y si falló la carga, se intenta de nuevo)
+                val list = if (mixPlayed || mixTracks == null) withContext(Dispatchers.IO) { DirectYouTube.artistTracks(a) }
+                else mixTracks!!.await()
+                list.shuffled()
+            }.getOrDefault(emptyList())
+            if (tracks.isEmpty()) { message = "No se pudo preparar el mix de ${a.name}"; return@launch }
+            mixPlayed = true
+            if (radio) toggleRadio() // el mix es solo del artista
+            playList(tracks, 0)
+            message = "Mix de ${a.name}: ${tracks.size} canciones"
+        }
     }
 
     /** Búsqueda mientras escribes (como Spotify): se lanza al dejar de escribir 0,45 s. */
@@ -175,15 +193,24 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (!typing) typingJob?.cancel()
         searchJob?.cancel()
-        if (!q.equals(artistQuery, ignoreCase = true)) { artistJob?.cancel(); artistMix = null; artistQuery = "" }
+        if (!typing && !q.equals(artistQuery, ignoreCase = true)) artistCard = null
         searchJob = viewModelScope.launch {
             message = null
+            // ¿Es un artista? A la vez que la búsqueda
+            val artistJob = if (q.equals(artistQuery, ignoreCase = true)) null
+                else async(Dispatchers.IO) { runCatching { DirectYouTube.findArtist(q) }.getOrNull() }
             if (!typing) results = emptyList() // al escribir, se mantienen los resultados hasta que llegan los nuevos
             loading = results.isEmpty()
             try {
-                results = YouTube.search(q, onlySongs)
+                val found = YouTube.search(q, onlySongs)
+                // La tarjeta del mix sale a la vez que los resultados (como mucho 1,2 s más)
+                if (artistJob != null) {
+                    val a = withTimeoutOrNull(1200) { artistJob.await() }
+                    showArtist(q, a)
+                    if (a == null) launch { artistJob.await()?.let { if (query.trim() == q) showArtist(q, it) } }
+                }
+                results = found
                 if (results.isEmpty()) message = "Sin resultados."
-                loadArtistMix(q, typing)
                 prefetchResults(results)
             } catch (e: Exception) {
                 message = "Error al buscar: ${e.message ?: e.javaClass.simpleName}"

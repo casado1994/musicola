@@ -146,7 +146,7 @@ object DirectYouTube {
     // Igual que la web (/api/artist): si la búsqueda es un artista de YouTube Music, sus canciones
     // salen de la lista «Canciones» de su página (o del botón «Aleatorio»).
     data class ArtistMix(val name: String, val thumb: String, val tracks: List<Track>)
-    private data class Artist(val id: String, val name: String, val thumb: String)
+    data class Artist(val id: String, val name: String, val thumb: String)
 
     private const val ARTISTS_FILTER = "EgWKAQIgAWoMEA4QChADEAQQCRAF"
 
@@ -164,7 +164,9 @@ object DirectYouTube {
         return qt.containsAll(nt) && (qt - nt).size <= 1 && n.length >= 3
     }
 
-    private fun findArtist(q: String): Artist? {
+    /** ¿La búsqueda es un artista? Una sola petición (rápida). */
+    @Throws(IOException::class)
+    fun findArtist(q: String): Artist? {
         val j = innertube("music.youtube.com", "search", MUSIC,
             JSONObject().put("query", q).put("params", ARTISTS_FILTER))
         var found: Artist? = null
@@ -221,13 +223,11 @@ object DirectYouTube {
         return if (mine.size >= 5) mine else list
     }
 
-    /** Si la búsqueda es un artista, sus canciones (en orden aleatorio); si no, null. */
+    /** Las canciones del artista (para su mix). Varias peticiones: se piden por detrás. */
     @Throws(IOException::class)
-    fun artistMix(q: String): ArtistMix? {
-        val a = findArtist(q) ?: return null
+    fun artistTracks(a: Artist): List<Track> {
         var tracks = artistSongs(a)
         if (tracks.size < 10) tracks = dedupe(tracks + byArtist(runCatching { searchSongs(a.name) }.getOrDefault(emptyList()), a.name))
-        tracks = byArtist(dedupe(tracks), a.name)
-        return if (tracks.size >= 3) ArtistMix(a.name, a.thumb, tracks.shuffled()) else null
+        return byArtist(dedupe(tracks), a.name)
     }
 }

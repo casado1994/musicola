@@ -64,21 +64,36 @@ class PlaybackService : MediaLibraryService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val prefs by lazy { getSharedPreferences("musicola", Context.MODE_PRIVATE) }
     private val searchResults = ConcurrentHashMap<String, List<Track>>()
-    private val artistMixes = ConcurrentHashMap<String, DirectYouTube.ArtistMix>()
+    // Mix de un artista: saber si la búsqueda es un artista es una petición rápida (va a la vez
+    // que la búsqueda); sus canciones se cargan por detrás y se esperan solo al pulsar el mix.
+    private val artists = ConcurrentHashMap<String, DirectYouTube.Artist>()           // búsqueda -> artista
+    private val mixTracks = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<List<Track>>>() // id -> canciones
 
-    /** Si la búsqueda es un artista, su mix (se guarda para cuando se pulse). */
-    private suspend fun artistMixFor(query: String): DirectYouTube.ArtistMix? =
-        artistMixes[query.lowercase()] ?: withContext(Dispatchers.IO) {
-            runCatching { DirectYouTube.artistMix(query) }.getOrNull()
-        }?.also { artistMixes[query.lowercase()] = it }
+    private suspend fun findArtist(query: String): DirectYouTube.Artist? =
+        artists[query.lowercase()] ?: withContext(Dispatchers.IO) {
+            runCatching { DirectYouTube.findArtist(query) }.getOrNull()
+        }?.also { artists[query.lowercase()] = it; tracksOf(it) }
 
-    private fun mixItem(query: String, mix: DirectYouTube.ArtistMix) = MediaItem.Builder()
+    private fun tracksOf(a: DirectYouTube.Artist): kotlinx.coroutines.Deferred<List<Track>> {
+        mixTracks[a.id]?.let { return it }
+        return scope.async(Dispatchers.IO) { runCatching { DirectYouTube.artistTracks(a) }.getOrDefault(emptyList()) }
+            .also { mixTracks[a.id] = it }
+    }
+
+    private suspend fun artistMixFor(query: String): DirectYouTube.ArtistMix? {
+        val a = findArtist(query) ?: return null
+        var tracks = tracksOf(a).await()
+        if (tracks.isEmpty()) { mixTracks.remove(a.id); tracks = tracksOf(a).await() } // falló: otra vez
+        return if (tracks.size >= 3) DirectYouTube.ArtistMix(a.name, a.thumb, tracks) else null
+    }
+
+    private fun mixItem(query: String, a: DirectYouTube.Artist) = MediaItem.Builder()
         .setMediaId(MIX_PREFIX + query)
         .setMediaMetadata(
             MediaMetadata.Builder()
-                .setTitle("Mix de ${mix.name}")
-                .setArtist("${mix.tracks.size} canciones · orden aleatorio")
-                .apply { if (mix.thumb.isNotBlank()) setArtworkUri(Uri.parse(mix.thumb)) }
+                .setTitle("Mix de ${a.name}")
+                .setArtist("Sus canciones en orden aleatorio")
+                .apply { if (a.thumb.isNotBlank()) setArtworkUri(Uri.parse(a.thumb)) }
                 .setIsBrowsable(false)
                 .setIsPlayable(true)
                 .setMediaType(MediaMetadata.MEDIA_TYPE_PLAYLIST)
@@ -372,7 +387,7 @@ class PlaybackService : MediaLibraryService() {
                 RECENT -> folder(RECENT, "Recientes")
                 LISTS -> folder(LISTS, "Listas")
                 else -> if (mediaId.startsWith(MIX_PREFIX))
-                    artistMixes[mediaId.removePrefix(MIX_PREFIX).lowercase()]?.let { mixItem(mediaId.removePrefix(MIX_PREFIX), it) }
+                    artists[mediaId.removePrefix(MIX_PREFIX).lowercase()]?.let { mixItem(mediaId.removePrefix(MIX_PREFIX), it) }
                 else if (mediaId.startsWith(PL_PREFIX) && '|' !in mediaId)
                     playlists().find { it.id == mediaId.removePrefix(PL_PREFIX) }?.let { folder(mediaId, it.name) }
                 else splitId(mediaId)?.let { (parent, id) ->
@@ -392,7 +407,7 @@ class PlaybackService : MediaLibraryService() {
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<Void>> {
             scope.launch {
-                val mixJob = async { artistMixFor(query) }
+                val mixJob = async { findArtist(query) }
                 val results = runCatching { YouTube.search(query, onlySongs = true) }.getOrDefault(emptyList())
                 searchResults[query] = results
                 val mix = mixJob.await()
@@ -415,8 +430,8 @@ class PlaybackService : MediaLibraryService() {
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
             val parent = SEARCH_PREFIX + query
-            val mix = artistMixes[query.lowercase()]
-            val items = listOfNotNull(mix?.let { mixItem(query, it) }) + listFor(parent).map { browseItem(parent, it) }
+            val artist = artists[query.lowercase()]
+            val items = listOfNotNull(artist?.let { mixItem(query, it) }) + listFor(parent).map { browseItem(parent, it) }
             return Futures.immediateFuture(LibraryResult.ofItemList(paginate(items, page, pageSize), params))
         }
 

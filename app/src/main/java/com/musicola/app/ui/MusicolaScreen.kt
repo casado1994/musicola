@@ -211,7 +211,7 @@ private fun ResultsList(vm: PlayerViewModel, onAddToList: (Track) -> Unit) {
         return
     }
     LazyColumn(contentPadding = PaddingValues(8.dp)) {
-        vm.artistMix?.let { mix -> item(key = "mix") { ArtistMixCard(mix) { vm.playArtistMix() } } }
+        vm.artistCard?.let { card -> item(key = "mix") { ArtistMixCard(card) { vm.playArtistMix() } } }
         itemsIndexed(vm.results, key = { i, t -> "r$i${t.id}" }) { _, t ->
             TrackRow(t, playing = vm.current?.id == t.id, onClick = { vm.playNow(t) }, onPress = { vm.prefetchOne(t) }) {
                 FavAction(vm, t)
@@ -223,7 +223,8 @@ private fun ResultsList(vm: PlayerViewModel, onAddToList: (Track) -> Unit) {
 
 /** «Mix de <artista>»: aparece encima de los resultados cuando lo buscado es un artista. */
 @Composable
-private fun ArtistMixCard(mix: com.musicola.app.data.DirectYouTube.ArtistMix, onPlay: () -> Unit) {
+private fun ArtistMixCard(card: PlayerViewModel.ArtistCard, onPlay: () -> Unit) {
+    val mix = card.artist
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)
             .clip(RoundedCornerShape(14.dp))
@@ -239,7 +240,7 @@ private fun ArtistMixCard(mix: com.musicola.app.data.DirectYouTube.ArtistMix, on
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text("Mix de ${mix.name}", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${mix.tracks.size} canciones · orden aleatorio", color = Muted, fontSize = 13.sp)
+            Text((card.count?.let { "$it canciones · " } ?: "") + "orden aleatorio", color = Muted, fontSize = 13.sp)
         }
         Box(Modifier.size(44.dp).clip(CircleShape).background(Accent), contentAlignment = Alignment.Center) {
             Icon(Icons.Default.PlayArrow, "Reproducir el mix", tint = Color.Black)

@@ -875,39 +875,71 @@ async def track_info(vid: str):
         raise HTTPException(502, f"No se pudo obtener la canción: {e}") from e
 
 
-_artist_cache: dict[str, tuple[float, dict]] = {}
+_artist_cache: dict[str, tuple[float, dict | None]] = {}   # búsqueda -> artista (o None)
+_mix_tasks: dict[str, tuple[float, asyncio.Task]] = {}       # id del artista -> canciones
+
+
+async def _mix_tracks(artist: dict) -> list[dict]:
+    tracks, origin = await _artist_songs(artist)
+    if len(tracks) < 10:  # poco: se completa con la búsqueda de canciones
+        extra = _by_artist(await _direct_search(artist["name"], songs=True), artist["name"])
+        tracks = _dedupe(tracks + extra)
+    tracks = _by_artist(_dedupe(tracks), artist["name"])
+    print(f"[musicola] mix de {artist['name']}: {len(tracks)} canciones ({origin})", flush=True)
+    return tracks
+
+
+def _mix_task(artist: dict) -> asyncio.Task:
+    """Las canciones del artista se preparan por detrás nada más encontrarlo (una vez por hora)."""
+    hit = _mix_tasks.get(artist["id"])
+    if hit and hit[0] > time.time() and not (hit[1].done() and (hit[1].exception() or not hit[1].result())):
+        return hit[1]
+    task = asyncio.ensure_future(_mix_tracks(artist))
+    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+    _mix_tasks[artist["id"]] = (time.time() + 3600, task)
+    _trim(_mix_tasks, 60)
+    return task
 
 
 @app.get("/api/artist")
-async def artist_mix(q: str = Query(..., min_length=2, max_length=200), n: int = Query(50, ge=5, le=100)):
-    """Si la búsqueda es un artista: {artist, thumb, tracks (mezcladas), origen}; si no, {}."""
-    import random
+async def artist_lookup(q: str = Query(..., min_length=2, max_length=200)):
+    """¿La búsqueda es un artista? Rápido (una petición): {id, artist, thumb}, o {} si no.
+    Sus canciones empiezan a prepararse ya, para /api/artist/mix."""
     key = q.strip().lower()
     hit = _artist_cache.get(key)
     if hit and hit[0] > time.time():
-        data = dict(hit[1])
+        artist = hit[1]
     else:
-        data = {}
+        artist = None
         try:
             artist = await _find_artist(q)
-            if artist:
-                tracks, origin = await _artist_songs(artist)
-                if len(tracks) < 10:  # poco: se completa con la búsqueda de canciones
-                    extra = _by_artist(await _direct_search(artist["name"], songs=True), artist["name"])
-                    tracks, origin = _dedupe(tracks + extra), origin + " + búsqueda"
-                tracks = _by_artist(_dedupe(tracks), artist["name"])
-                if len(tracks) >= 3:
-                    data = {"artist": artist["name"], "thumb": artist["thumb"], "tracks": tracks, "origen": origin}
         except Exception as e:
-            print(f"[musicola] mix de artista para «{q}» falló: {e}", flush=True)
-        _artist_cache[key] = (time.time() + (3600 if data else 600), data)
-        _trim(_artist_cache, 100)
-        data = dict(data)
-    if data.get("tracks"):
-        tracks = list(data["tracks"])
-        random.shuffle(tracks)  # cada vez, un orden distinto
-        data["tracks"] = tracks[:n]
-    return data
+            print(f"[musicola] búsqueda de artista «{q}» falló: {e}", flush=True)
+        _artist_cache[key] = (time.time() + (6 * 3600 if artist else 1800), artist)
+        _trim(_artist_cache, 300)
+    if not artist:
+        return {}
+    task = _mix_task(artist)
+    out = {"id": artist["id"], "artist": artist["name"], "thumb": artist["thumb"]}
+    if task.done() and not task.exception():
+        out["count"] = len(task.result())
+    return out
+
+
+@app.get("/api/artist/mix")
+async def artist_mix(id: str = Query(..., pattern=r"^UC[\w-]{10,40}$"), name: str = Query("", max_length=200),
+                     n: int = Query(60, ge=5, le=100)):
+    """Las canciones del artista, en un orden aleatorio distinto cada vez."""
+    import random
+    hit = _mix_tasks.get(id)
+    task = hit[1] if hit else _mix_task({"id": id, "name": name, "thumb": ""})
+    try:
+        tracks = list(await asyncio.shield(task))
+    except Exception as e:
+        _mix_tasks.pop(id, None)
+        raise HTTPException(502, f"No se pudo preparar el mix: {e}") from e
+    random.shuffle(tracks)
+    return {"tracks": tracks[:n]}
 
 
 _radio_cache: dict[str, tuple[float, list]] = {}

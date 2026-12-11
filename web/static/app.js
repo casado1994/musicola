@@ -786,6 +786,8 @@ async function runSearch(q, { typing = false } = {}) {
   if (artistMix && artistMix.q !== q) { artistMix = null; renderArtistCard(); }
   if (currentTab !== "results") document.querySelector('.tabs button[data-tab="results"]').click();
   if (!state.results.length) setStatus("Buscando…");
+  // ¿Es un artista? Se pregunta a la vez que la búsqueda (una petición rápida)
+  const artistP = artistMix && artistMix.q === q ? Promise.resolve(artistMix) : findArtist(q);
   try {
     const r = await fetch(withToken(`/api/search?q=${encodeURIComponent(q)}&mode=${state.mode}`));
     if (seq !== searchSeq) return;
@@ -798,10 +800,13 @@ async function runSearch(q, { typing = false } = {}) {
     if (!r.ok) throw new Error((await r.json()).detail || r.status);
     const results = await r.json();
     if (seq !== searchSeq) return;
+    // El mix del artista sale como primer resultado, a la vez que los demás (sin que nada salte
+    // de sitio después): se espera a la respuesta del artista como mucho 1,2 s más.
+    const artist = await Promise.race([artistP, new Promise((res) => setTimeout(() => res(undefined), 1200))]);
+    if (seq !== searchSeq) return;
     state.results = results;
-    // ¿Es un artista? Entonces se ofrece su mix encima de los resultados
-    if (typing) setTimeout(() => { if (seq === searchSeq) loadArtistMix(q, seq); }, 1500);
-    else loadArtistMix(q, seq);
+    if (artist === undefined) artistP.then((a) => { if (seq === searchSeq && !state.results.length) setArtistMix(a); });
+    else setArtistMix(artist);
     // Como Spotify: el servidor prepara los primeros segundos de TODOS los resultados, de arriba abajo
     // Los 6 primeros (con más, YouTube nos toma por bot). Si se está escribiendo, solo cuando
     // los resultados llevan 1,5 s sin cambiar, para no precargar cada letra.
@@ -1222,17 +1227,29 @@ async function pastePlaylist() {
 $("#pl-paste").onclick = pastePlaylist;
 
 // ---------- Mix de un artista ----------
-// Si lo buscado es un artista, encima de los resultados aparece «Mix de <artista>»: sus
-// canciones en orden aleatorio (el servidor las saca de su página de YouTube Music).
-let artistMix = null; // {q, artist, thumb, tracks}
-async function loadArtistMix(q, seq) {
+// Si lo buscado es un artista, el primer resultado es «Mix de <artista>»: sus canciones en
+// orden aleatorio. El servidor las va preparando nada más encontrar al artista; la web las pide
+// en cuanto se ve la tarjeta, así al tocarla ya están.
+let artistMix = null; // {q, id, artist, thumb, count, tracksP}
+async function findArtist(q) {
   try {
     const r = await fetch(withToken(`/api/artist?q=${encodeURIComponent(q)}`));
-    if (!r.ok || seq !== searchSeq) return;
-    const d = await r.json();
-    if (seq !== searchSeq) return;
-    artistMix = d && d.tracks && d.tracks.length ? { q, ...d } : null;
-  } catch { artistMix = null; }
+    const d = r.ok ? await r.json() : null;
+    return d && d.id ? { q, ...d } : null;
+  } catch { return null; }
+}
+function mixTracks(m) {
+  return fetch(withToken(`/api/artist/mix?id=${encodeURIComponent(m.id)}&name=${encodeURIComponent(m.artist)}`))
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`error ${r.status}`))))
+    .then((d) => (d.tracks || []));
+}
+function setArtistMix(a) {
+  artistMix = a || null;
+  if (artistMix && !artistMix.tracksP) {
+    const m = artistMix;
+    m.tracksP = mixTracks(m);
+    m.tracksP.then((t) => { if (artistMix === m) { m.count = t.length; renderArtistCard(); } }, () => { m.tracksP = null; });
+  }
   renderArtistCard();
 }
 function renderArtistCard() {
@@ -1243,22 +1260,24 @@ function renderArtistCard() {
   const m = artistMix;
   el.innerHTML = `
     <div class="artist-photo">${m.thumb ? `<img src="${esc(m.thumb)}" alt="" referrerpolicy="no-referrer">` : icon("radio")}</div>
-    <div class="meta"><div class="title">Mix de ${esc(m.artist)}</div><div class="sub">${m.tracks.length} canciones · orden aleatorio</div></div>
-    <button class="artist-play" title="Reproducir el mix">${icon("play")}</button>`;
+    <div class="meta"><div class="title">Mix de ${esc(m.artist)}</div><div class="sub">${m.count ? `${m.count} canciones · ` : ""}orden aleatorio</div></div>
+    <button class="artist-play" title="Reproducir el mix">${m.loading ? '<span class="spinner"></span>' : icon("play")}</button>`;
   el.onclick = () => playArtistMix();
 }
 async function playArtistMix() {
-  if (!artistMix) return;
-  // Cada vez, un orden distinto
-  let tracks = artistMix.tracks;
+  const m = artistMix;
+  if (!m || m.loading) return;
+  m.loading = true; renderArtistCard();
+  let tracks = [];
   try {
-    const r = await fetch(withToken(`/api/artist?q=${encodeURIComponent(artistMix.q)}`));
-    const d = r.ok ? await r.json() : null;
-    if (d && d.tracks && d.tracks.length) tracks = d.tracks;
+    // Cada vez, un orden distinto: si ya se había puesto, se pide otra mezcla
+    tracks = m.played || !m.tracksP ? await mixTracks(m) : await m.tracksP;
   } catch {}
+  m.loading = false; m.played = true; renderArtistCard();
+  if (!tracks.length) return toast(`No se pudo preparar el mix de ${m.artist}`);
   state.radio = false;
   shuffleNext = null;
   state.queue = tracks.map((t) => ({ ...t }));
   playIndex(0);
-  toast(`Mix de ${artistMix.artist}: ${tracks.length} canciones`);
+  toast(`Mix de ${m.artist}: ${tracks.length} canciones`);
 }
