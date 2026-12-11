@@ -99,7 +99,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
 import coil.compose.AsyncImage
-import androidx.compose.foundation.lazy.item
 import androidx.compose.ui.graphics.Brush
 import com.musicola.app.data.Track
 import kotlinx.coroutines.delay
