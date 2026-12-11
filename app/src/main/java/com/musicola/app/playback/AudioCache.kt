@@ -30,8 +30,8 @@ object AudioCache {
     /** ~10-15 s de audio a 128-160 kbps */
     const val PREFETCH_BYTES = 256L * 1024
 
-    /** Las precargas van de 2 en 2 para no competir con lo que está sonando. */
-    val dispatcher = Dispatchers.IO.limitedParallelism(2)
+    /** Las precargas de fondo van de 3 en 3 para no competir con lo que está sonando. */
+    val dispatcher = Dispatchers.IO.limitedParallelism(3)
 
     private var cache: SimpleCache? = null
     lateinit var factory: CacheDataSource.Factory

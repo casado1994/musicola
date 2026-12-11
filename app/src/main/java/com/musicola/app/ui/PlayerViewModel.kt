@@ -261,19 +261,30 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         prefetchJob = prefetchList(list)
     }
 
-    private fun prefetchList(list: List<Track>): Job = viewModelScope.launch(AudioCache.dispatcher) {
-        val withAudio = if (unmetered()) list.size else 5
-        for (pair in list.take(withAudio).chunked(2)) {
+    /**
+     * 1) La dirección del audio de TODAS, a la vez (lo que más tarda y apenas gasta datos): así
+     *    cualquier resultado que toques ya sabe de dónde bajar.
+     * 2) Después, el principio del audio en orden, de 3 en 3.
+     * Mientras suena algo que acabas de tocar, esto espera (ver [holdBackground]).
+     */
+    private fun prefetchList(list: List<Track>): Job = viewModelScope.launch(resolveDispatcher) {
+        list.filter { !StreamResolver.isCached(it.id) && !AudioCache.hasStart(it.id) }
+            .map { t -> async { runCatching { StreamResolver.resolve(t.id) } } }
+            .awaitAll()
+        val withAudio = if (unmetered()) list.size else 8
+        val pending = list.take(withAudio).filter { !AudioCache.hasStart(it.id) }
+        for (group in pending.chunked(3)) {
             if (!isActive) break
-            pair.map { t -> async { AudioCache.prefetchStart(t.id) } }.awaitAll()
-        }
-        for (pair in list.drop(withAudio).chunked(2)) {
-            if (!isActive) break
-            pair.map { t ->
-                async { if (!StreamResolver.isCached(t.id)) runCatching { StreamResolver.resolve(t.id) } }
-            }.awaitAll()
+            waitWhileHeld()
+            group.map { t -> async(AudioCache.dispatcher) { AudioCache.prefetchStart(t.id) } }.awaitAll()
         }
     }
+
+    // Lo que tocas va primero: las precargas de fondo se apartan unos segundos
+    private val resolveDispatcher = Dispatchers.IO.limitedParallelism(8)
+    @Volatile private var heldUntil = 0L
+    private fun holdBackground(ms: Long = 4000) { heldUntil = System.currentTimeMillis() + ms }
+    private suspend fun waitWhileHeld() { while (System.currentTimeMillis() < heldUntil) delay(150) }
 
     private var tabJob: Job? = null
 
@@ -288,10 +299,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         tabJob = prefetchList(list)
     }
 
-    /** Al tocar una canción (antes de levantar el dedo) se empieza a preparar. */
+    /** Al tocar una canción (antes de levantar el dedo) se empieza a preparar, sin hacer cola. */
     fun prefetchOne(t: Track) {
+        holdBackground()
         if (AudioCache.hasStart(t.id)) return
-        viewModelScope.launch(AudioCache.dispatcher) { AudioCache.prefetchStart(t.id) }
+        viewModelScope.launch(Dispatchers.IO) { AudioCache.prefetchStart(t.id) }
     }
 
     fun chooseOnlySongs(value: Boolean) {
@@ -306,6 +318,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun playNow(track: Track) {
+        holdBackground()
         val c = controller ?: return
         val existing = queue.indexOfFirst { it.id == track.id }
         val target = if (existing >= 0) existing else {
@@ -319,6 +332,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun playList(tracks: List<Track>, start: Int) {
+        holdBackground()
         val c = controller ?: return
         c.setMediaItems(tracks.map { it.toMediaItem() }, start, 0)
         c.prepare()
@@ -340,6 +354,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun removeAt(i: Int) { controller?.removeMediaItem(i) }
     fun moveUp(i: Int) { if (i > 0) controller?.moveMediaItem(i, i - 1) }
     fun playAt(i: Int) {
+        holdBackground()
         val c = controller ?: return
         c.seekTo(i, 0); ensurePrepared(c); c.play()
     }
