@@ -27,11 +27,14 @@ import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.musicola.app.MainActivity
+import com.musicola.app.data.DirectYouTube
 import com.musicola.app.data.Playlist
 import com.musicola.app.data.Track
 import com.musicola.app.data.YouTube
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.future
@@ -53,6 +56,7 @@ class PlaybackService : MediaLibraryService() {
         const val SEARCH_PREFIX = "search:"
         const val LISTS = "lists"
         const val PL_PREFIX = "pl:"
+        const val MIX_PREFIX = "mix:" // «Mix de <artista>» en los resultados de búsqueda
         const val MAX_RECENT = 50
     }
 
@@ -60,6 +64,33 @@ class PlaybackService : MediaLibraryService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val prefs by lazy { getSharedPreferences("musicola", Context.MODE_PRIVATE) }
     private val searchResults = ConcurrentHashMap<String, List<Track>>()
+    private val artistMixes = ConcurrentHashMap<String, DirectYouTube.ArtistMix>()
+
+    /** Si la búsqueda es un artista, su mix (se guarda para cuando se pulse). */
+    private suspend fun artistMixFor(query: String): DirectYouTube.ArtistMix? =
+        artistMixes[query.lowercase()] ?: withContext(Dispatchers.IO) {
+            runCatching { DirectYouTube.artistMix(query) }.getOrNull()
+        }?.also { artistMixes[query.lowercase()] = it }
+
+    private fun mixItem(query: String, mix: DirectYouTube.ArtistMix) = MediaItem.Builder()
+        .setMediaId(MIX_PREFIX + query)
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle("Mix de ${mix.name}")
+                .setArtist("${mix.tracks.size} canciones · orden aleatorio")
+                .apply { if (mix.thumb.isNotBlank()) setArtworkUri(Uri.parse(mix.thumb)) }
+                .setIsBrowsable(false)
+                .setIsPlayable(true)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_PLAYLIST)
+                .build()
+        )
+        .build()
+
+    /** El mix, mezclado de nuevo cada vez, listo para la cola. El mix es solo del artista: sin radio. */
+    private fun mixQueue(mix: DirectYouTube.ArtistMix): List<MediaItem> {
+        prefs.edit().putBoolean("radio", false).apply()
+        return mix.tracks.shuffled().map { it.toMediaItem() }
+    }
     private var radioBusy = false
 
     // Al activar la radio desde la app, se rellena la cola al momento si hace falta
@@ -340,7 +371,9 @@ class PlaybackService : MediaLibraryService() {
                 FAVS -> folder(FAVS, "Favoritos")
                 RECENT -> folder(RECENT, "Recientes")
                 LISTS -> folder(LISTS, "Listas")
-                else -> if (mediaId.startsWith(PL_PREFIX) && '|' !in mediaId)
+                else -> if (mediaId.startsWith(MIX_PREFIX))
+                    artistMixes[mediaId.removePrefix(MIX_PREFIX).lowercase()]?.let { mixItem(mediaId.removePrefix(MIX_PREFIX), it) }
+                else if (mediaId.startsWith(PL_PREFIX) && '|' !in mediaId)
                     playlists().find { it.id == mediaId.removePrefix(PL_PREFIX) }?.let { folder(mediaId, it.name) }
                 else splitId(mediaId)?.let { (parent, id) ->
                     listFor(parent).firstOrNull { it.id == id }?.let { browseItem(parent, it) }
@@ -359,9 +392,11 @@ class PlaybackService : MediaLibraryService() {
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<Void>> {
             scope.launch {
+                val mixJob = async { artistMixFor(query) }
                 val results = runCatching { YouTube.search(query, onlySongs = true) }.getOrDefault(emptyList())
                 searchResults[query] = results
-                session.notifySearchResultChanged(browser, query, results.size, params)
+                val mix = mixJob.await()
+                session.notifySearchResultChanged(browser, query, results.size + (if (mix != null) 1 else 0), params)
                 // Android Auto: primeros segundos de audio de los 5 primeros y URL del resto
                 launch(AudioCache.dispatcher) {
                     for (t in results.take(5)) AudioCache.prefetchStart(t.id)
@@ -380,7 +415,8 @@ class PlaybackService : MediaLibraryService() {
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
             val parent = SEARCH_PREFIX + query
-            val items = listFor(parent).map { browseItem(parent, it) }
+            val mix = artistMixes[query.lowercase()]
+            val items = listOfNotNull(mix?.let { mixItem(query, it) }) + listFor(parent).map { browseItem(parent, it) }
             return Futures.immediateFuture(LibraryResult.ofItemList(paginate(items, page, pageSize), params))
         }
 
@@ -394,6 +430,10 @@ class PlaybackService : MediaLibraryService() {
                 return scope.future {
                     YouTube.search(query, onlySongs = true).map { it.toMediaItem() }.toMutableList()
                 }
+            }
+            val mixId = mediaItems.singleOrNull()?.mediaId?.takeIf { it.startsWith(MIX_PREFIX) }
+            if (mixId != null) {
+                return scope.future { artistMixFor(mixId.removePrefix(MIX_PREFIX))?.let { mixQueue(it) }.orEmpty().toMutableList() }
             }
             return Futures.immediateFuture(mediaItems.map { toPlayable(it) }.toMutableList())
         }
@@ -411,8 +451,18 @@ class PlaybackService : MediaLibraryService() {
             val query = single?.requestMetadata?.searchQuery
             if (query != null) {
                 return scope.future {
-                    val list = runCatching { YouTube.search(query, onlySongs = true) }
+                    // «Ok Google, pon Bad Bunny en Musicola»: si es un artista, suena su mix
+                    val mix = artistMixFor(query)
+                    val list = mix?.let { mixQueue(it) } ?: runCatching { YouTube.search(query, onlySongs = true) }
                         .getOrDefault(emptyList()).map { it.toMediaItem() }
+                    MediaItemsWithStartPosition(list, if (list.isEmpty()) C.INDEX_UNSET else 0, C.TIME_UNSET)
+                }
+            }
+
+            // «Mix de <artista>» pulsado en los resultados de búsqueda
+            single?.mediaId?.takeIf { it.startsWith(MIX_PREFIX) }?.let { id ->
+                return scope.future {
+                    val list = artistMixFor(id.removePrefix(MIX_PREFIX))?.let { mixQueue(it) }.orEmpty()
                     MediaItemsWithStartPosition(list, if (list.isEmpty()) C.INDEX_UNSET else 0, C.TIME_UNSET)
                 }
             }
