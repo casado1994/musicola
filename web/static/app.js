@@ -494,6 +494,10 @@ audio.addEventListener("durationchange", () => {
   $("#seek").max = Math.floor(audio.duration || 0);
   $("#t-dur").textContent = fmt(audio.duration);
 });
+const resumed = new Map(); // id -> veces que se ha reanudado tras un corte
+let lastPos = 0;
+audio.addEventListener("timeupdate", () => { if (audio.currentTime > 0) lastPos = audio.currentTime; });
+audio.addEventListener("loadstart", () => { lastPos = 0; });
 audio.addEventListener("error", async () => {
   if (mse) { mseFail(mse, "error del reproductor"); return; } // reintenta con el método anterior
   setLoading(false);
@@ -501,6 +505,18 @@ audio.addEventListener("error", async () => {
   if (!t) return;
   // Si falló con HLS, se reintenta al momento de la forma normal
   if (USE_HLS && !hlsFailed.has(t.id)) { hlsFailed.add(t.id); playIndex(state.index); return; }
+  // Corte a mitad (o al poco de empezar): se reanuda la misma canción desde donde iba, en vez de
+  // saltarla. El servidor, mientras tanto, pide el resto por otra vía si YouTube le cortó la suya.
+  const at = audio.currentTime || lastPos;
+  if ((resumed.get(t.id) || 0) < 2) {
+    resumed.set(t.id, (resumed.get(t.id) || 0) + 1);
+    setTimeout(() => {
+      if (!current() || current().id !== t.id) return;
+      playIndex(state.index);
+      if (at > 1) audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = at; } catch {} }, { once: true });
+    }, 600);
+    return;
+  }
   // Pregunta al servidor el motivo exacto del fallo
   let why = "";
   try {

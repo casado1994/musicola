@@ -9,6 +9,7 @@ Backend FastAPI:
 import asyncio
 import os
 import re
+from urllib.parse import parse_qs, urlsplit
 import time
 from contextlib import asynccontextmanager
 
@@ -282,6 +283,7 @@ class Route:
         self.ip = ""
         self.blocks = 0          # bloqueos "no eres un bot" seguidos (alarga la pausa)
         self.last_rotate = 0.0
+        self.rejected: list[float] = []  # descargas a mitad de canción que YouTube rechazó por esta ruta
 
 
 ROUTES: dict[str, Route] = {"directa": Route("directa", None)}
@@ -632,11 +634,13 @@ def _warp_rotate(route: Route):
         print(f"[musicola] WARP: no se pudo renovar la identidad ({e})", flush=True)
 
 
-async def _resolve_any(vid: str) -> dict:
+async def _resolve_any(vid: str, avoid: str | None = None) -> dict:
+    """avoid: ruta cuya vía rápida acaba de dar una URL que YouTube rechazó al descargar el resto
+    de la canción; se usa otra (otro túnel o yt-dlp con token)."""
     # Vía rápida: primero por la ruta directa y, si YouTube la bloquea, por WARP en la misma petición
     for route in list(ROUTES.values()):
         st = route.fast
-        if not (route.up and route.api is not None and st.available()):
+        if route.name == avoid or not (route.up and route.api is not None and st.available()):
             continue
         t0 = time.time()
         try:
@@ -682,7 +686,7 @@ async def _resolve_any(vid: str) -> dict:
     return await _resolve_timed(vid)  # reserva: yt-dlp (directo y por WARP)
 
 
-async def resolve(vid: str, force: bool = False) -> dict:
+async def resolve(vid: str, force: bool = False, avoid: str | None = None) -> dict:
     now = time.time()
     hit = _url_cache.get(vid)
     if hit and not force and hit[0] > now:
@@ -691,7 +695,7 @@ async def resolve(vid: str, force: bool = False) -> dict:
     # en vez de lanzar otra: en el plan gratuito la CPU es muy escasa.
     fut = _inflight.get(vid)
     if fut is None or force:
-        fut = asyncio.ensure_future(_resolve_any(vid))
+        fut = asyncio.ensure_future(_resolve_any(vid, avoid))
         _inflight[vid] = fut
         fut.add_done_callback(lambda f, v=vid: _inflight.pop(v) if _inflight.get(v) is f else None)
     try:
@@ -1044,10 +1048,28 @@ def _parse_range(h: str | None):
     return int(m.group(1)), (int(m.group(2)) if m.group(2) else None)
 
 
+_last_via: dict[str, str] = {}
+
+
+def _reject(route: Route):
+    """YouTube rechaza el resto de una canción por la vía rápida de esta ruta (da el principio y
+    corta: lo hace con las IP que tiene marcadas). Si pasa a menudo, se aparta 30 min y las
+    canciones se piden por otra vía desde el principio."""
+    now = time.time()
+    route.rejected = [t for t in route.rejected if t > now - 600] + [now]
+    if len(route.rejected) >= 3:
+        route.rejected = []
+        route.fast.paused_until = now + 30 * 60
+        route.fast.last_error = "YouTube corta las canciones a mitad por esta vía"
+        print(f"[musicola] '{route.fast.name}' en pausa 30 min: YouTube corta las canciones a mitad", flush=True)
+
+
 async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: int | None):
-    """Abre la descarga desde YouTube a partir de 'start' (reintenta una vez si la URL caducó)."""
-    for attempt in range(2):
-        info = await resolve(vid, force=attempt > 0)
+    """Abre la descarga desde YouTube a partir de 'start'. Si YouTube la rechaza (URL caducada, o
+    IP marcada que solo deja bajar el principio), se pide una URL nueva por OTRA vía."""
+    avoid = None
+    for attempt in range(3):
+        info = await resolve(vid, force=attempt > 0, avoid=avoid)
         headers = dict(info["headers"])
         headers["Range"] = f"bytes={start}-{'' if end is None else end}"
         # Las URLs de YouTube solo valen para la IP que las pidió: se descarga por la misma ruta
@@ -1059,22 +1081,37 @@ async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: i
             if route.proxy:
                 route.up = False
                 _warp_check.set()
-            if attempt == 0:
+            avoid = route.name if info.get("via") else avoid
+            if attempt < 2:
                 continue
             raise HTTPException(502, "No se pudo conectar con YouTube")
-        if up.status_code in (403, 410) and attempt == 0:
+        if up.status_code in (403, 410) and attempt < 2:
             await up.aclose()
+            # La primera vez al principio puede ser solo una URL caducada (misma vía); a mitad de
+            # canción, o si se repite, es la vía la que no sirve: se cambia.
+            if (start > 0 or attempt > 0) and info.get("via"):
+                avoid = info["via"]
+                if up.status_code == 403:
+                    _reject(route)
+            print(f"[musicola] {vid}: YouTube rechazó la descarga desde {start} ({up.status_code}, "
+                  f"vía {info.get('via') or 'yt-dlp'}); se reintenta" + (f" sin '{avoid}'" if avoid else ""), flush=True)
             continue
         if up.status_code >= 400:
             await up.aclose()
-            raise HTTPException(502, f"YouTube respondió {up.status_code}")
+            raise HTTPException(502, f"YouTube respondió {up.status_code} (intento {attempt + 1})")
         total = None
         cr = up.headers.get("content-range", "")
         if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
             total = int(cr.rsplit("/", 1)[1])
         elif up.status_code == 200 and up.headers.get("content-length", "").isdigit():
             total = int(up.headers["content-length"])
+        old = AUDIO.meta.get(vid)
+        if start > 0 and total and old and old["total"] != total and attempt < 2:
+            # La otra vía ha dado otra versión del archivo: no se puede empalmar con lo ya enviado
+            await up.aclose()
+            continue
         AUDIO.remember(vid, total, info["mime"])
+        _last_via[vid] = (info.get("via") or "yt-dlp") + (f" (intento {attempt + 1})" if attempt else "")
         return up, info, total
     raise HTTPException(502, "No se pudo abrir el audio")
 
@@ -1275,7 +1312,11 @@ def _traced(gen, entry: dict, t0: float):
                     entry["primer_byte_ms"] = round((time.time() - t0) * 1000)
                 n += len(chunk)
                 yield chunk
+        except BaseException as e:
+            entry["error"] = (getattr(e, "detail", None) or str(e) or type(e).__name__)[:160]
+            raise
         finally:
+            entry["ruta"] = _last_via.get(entry.get("video"), "")
             entry["kb_enviados"] = n // 1024
             entry["total_ms"] = round((time.time() - t0) * 1000)
     return wrapped()
@@ -1285,6 +1326,15 @@ def _traced(gen, entry: dict, t0: float):
 async def stream(vid: str, request: Request):
     if not ID_RE.match(vid):
         raise HTTPException(400, "ID no válido")
+    try:
+        return await _stream(vid, request)
+    except HTTPException as e:
+        if _debug_server and _debug_server[0].get("video") == vid and "origen" not in _debug_server[0]:
+            _debug_server[0]["error"] = str(e.detail)[:160]
+        raise
+
+
+async def _stream(vid: str, request: Request):
     client: httpx.AsyncClient = request.app.state.http
     start, end = _parse_range(request.headers.get("range"))
     t0 = time.time()
@@ -1584,6 +1634,36 @@ async def diag_rutas(v: str = "jNQXAC9IVRw"):
                 res["youtube"] = f"falló: {str(e)[:140] or type(e).__name__}"
         out[route.name] = res
     _diag_cache.update(t=time.time(), data=out)
+    return out
+
+
+@app.get("/diag/continuar")
+async def diag_continuar(v: str = "kJQP7kiw5Fk"):
+    """Lo mismo que hace el navegador al empezar una canción: pedir la URL, bajar el principio y
+    luego seguir desde el medio MB. Dice por qué vía y qué responde YouTube."""
+    if not ID_RE.match(v):
+        raise HTTPException(400, "ID no válido")
+    try:
+        info = await resolve(v, force=True)
+    except HTTPException as e:
+        return {"resolver": f"falló: {e.detail}"}
+    q = parse_qs(urlsplit(info["url"]).query)
+    out = {"resolver": {"via": info.get("via") or "yt-dlp", "itag": (q.get("itag") or [None])[0],
+                        "clen": (q.get("clen") or [None])[0], "ip_en_url": (q.get("ip") or [None])[0],
+                        "token": "sí" if q.get("pot") else "no"}}
+    route = ROUTES.get(info.get("via") or "directa") or ROUTES["directa"]
+    for name, rng in (("principio", "bytes=0-262143"), ("continuacion", "bytes=524288-786431"), ("hasta_el_final", "bytes=524288-")):
+        t0 = time.time()
+        try:
+            async with route.dl.stream("GET", info["url"], headers={**info["headers"], "Range": rng}) as r:
+                got = 0
+                async for chunk in r.aiter_bytes():
+                    got += len(chunk)
+                    if got >= 262144:
+                        break
+                out[name] = f"{r.status_code} · {got // 1024} KB en {time.time() - t0:.2f}s"
+        except Exception as e:
+            out[name] = f"falló: {type(e).__name__}: {str(e)[:120]}"
     return out
 
 
