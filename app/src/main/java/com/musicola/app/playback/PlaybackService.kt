@@ -74,10 +74,29 @@ class PlaybackService : MediaLibraryService() {
             runCatching { DirectYouTube.findArtist(query) }.getOrNull()
         }?.also { artists[query.lowercase()] = it; tracksOf(it) }
 
+    // Orden de la próxima vez que se pulse cada mix, con sus primeras canciones ya precargadas
+    private val mixOrders = ConcurrentHashMap<String, List<Track>>()
+
+    private fun prepareOrder(id: String, tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        val order = tracks.shuffled()
+        mixOrders[id] = order
+        scope.launch(AudioCache.dispatcher) { order.take(2).forEach { runCatching { AudioCache.prefetchStart(it.id) } } }
+    }
+
     private fun tracksOf(a: DirectYouTube.Artist): kotlinx.coroutines.Deferred<List<Track>> {
         mixTracks[a.id]?.let { return it }
         return scope.async(Dispatchers.IO) { runCatching { DirectYouTube.artistTracks(a) }.getOrDefault(emptyList()) }
-            .also { mixTracks[a.id] = it }
+            .also { job ->
+                mixTracks[a.id] = job
+                scope.launch { prepareOrder(a.id, job.await()) }
+            }
+    }
+
+    private suspend fun artistMixQueue(query: String): List<MediaItem>? {
+        val a = findArtist(query) ?: return null
+        val mix = artistMixFor(query) ?: return null
+        return mixQueue(mix, a.id)
     }
 
     private suspend fun artistMixFor(query: String): DirectYouTube.ArtistMix? {
@@ -101,10 +120,12 @@ class PlaybackService : MediaLibraryService() {
         )
         .build()
 
-    /** El mix, mezclado de nuevo cada vez, listo para la cola. El mix es solo del artista: sin radio. */
-    private fun mixQueue(mix: DirectYouTube.ArtistMix): List<MediaItem> {
+    /** El mix en el orden ya preparado (otro distinto la próxima vez). El mix es solo del artista: sin radio. */
+    private fun mixQueue(mix: DirectYouTube.ArtistMix, id: String? = null): List<MediaItem> {
         prefs.edit().putBoolean("radio", false).apply()
-        return mix.tracks.shuffled().map { it.toMediaItem() }
+        val order = id?.let { mixOrders.remove(it) } ?: mix.tracks.shuffled()
+        if (id != null) prepareOrder(id, mix.tracks)
+        return order.map { it.toMediaItem() }
     }
     private var radioBusy = false
 
@@ -448,7 +469,7 @@ class PlaybackService : MediaLibraryService() {
             }
             val mixId = mediaItems.singleOrNull()?.mediaId?.takeIf { it.startsWith(MIX_PREFIX) }
             if (mixId != null) {
-                return scope.future { artistMixFor(mixId.removePrefix(MIX_PREFIX))?.let { mixQueue(it) }.orEmpty().toMutableList() }
+                return scope.future { artistMixQueue(mixId.removePrefix(MIX_PREFIX)).orEmpty().toMutableList() }
             }
             return Futures.immediateFuture(mediaItems.map { toPlayable(it) }.toMutableList())
         }
@@ -467,8 +488,7 @@ class PlaybackService : MediaLibraryService() {
             if (query != null) {
                 return scope.future {
                     // «Ok Google, pon Bad Bunny en Musicola»: si es un artista, suena su mix
-                    val mix = artistMixFor(query)
-                    val list = mix?.let { mixQueue(it) } ?: runCatching { YouTube.search(query, onlySongs = true) }
+                    val list = artistMixQueue(query) ?: runCatching { YouTube.search(query, onlySongs = true) }
                         .getOrDefault(emptyList()).map { it.toMediaItem() }
                     MediaItemsWithStartPosition(list, if (list.isEmpty()) C.INDEX_UNSET else 0, C.TIME_UNSET)
                 }
@@ -477,7 +497,7 @@ class PlaybackService : MediaLibraryService() {
             // «Mix de <artista>» pulsado en los resultados de búsqueda
             single?.mediaId?.takeIf { it.startsWith(MIX_PREFIX) }?.let { id ->
                 return scope.future {
-                    val list = artistMixFor(id.removePrefix(MIX_PREFIX))?.let { mixQueue(it) }.orEmpty()
+                    val list = artistMixQueue(id.removePrefix(MIX_PREFIX)).orEmpty()
                     MediaItemsWithStartPosition(list, if (list.isEmpty()) C.INDEX_UNSET else 0, C.TIME_UNSET)
                 }
             }

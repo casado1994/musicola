@@ -17,6 +17,7 @@ import com.musicola.app.data.Track
 import com.musicola.app.data.YouTube
 import com.musicola.app.playback.AudioCache
 import com.musicola.app.playback.StreamResolver
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -139,38 +140,60 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         private set
     private var artistQuery = ""
     private var mixTracks: kotlinx.coroutines.Deferred<List<Track>>? = null
-    private var mixPlayed = false
+    // El orden de la próxima vez que se pulse el mix: se decide ANTES y sus primeras canciones se
+    // precargan, así al pulsar suena al instante (antes se barajaba al pulsar y la primera
+    // canción nunca estaba precargada).
+    private var mixOrder: List<Track>? = null
+
+    private fun prepareMixOrder(a: DirectYouTube.Artist, tracks: List<Track>) {
+        if (tracks.isEmpty() || artistCard?.artist?.id != a.id) return
+        val order = tracks.shuffled()
+        mixOrder = order
+        order.take(2).forEach { prefetchOne(it) }
+    }
 
     private fun showArtist(q: String, a: DirectYouTube.Artist?) {
         artistQuery = q
-        if (a == null) { artistCard = null; mixTracks = null; return }
+        if (a == null) { artistCard = null; mixTracks = null; mixOrder = null; return }
         if (artistCard?.artist?.id == a.id) return
         artistCard = ArtistCard(a)
-        mixPlayed = false
+        mixOrder = null
         val job = viewModelScope.async(Dispatchers.IO) { DirectYouTube.artistTracks(a) }
         mixTracks = job
         viewModelScope.launch {
-            val n = runCatching { job.await().size }.getOrNull()
-            if (n != null && artistCard?.artist?.id == a.id) artistCard = ArtistCard(a, n)
+            val list = runCatching { job.await() }.getOrNull() ?: return@launch
+            if (artistCard?.artist?.id != a.id) return@launch
+            artistCard = ArtistCard(a, list.size)
+            prepareMixOrder(a, list)
         }
     }
 
     fun playArtistMix() {
         val card = artistCard ?: return
+        val a = card.artist
+        val ready = mixOrder
+        if (ready != null) { startMix(a, ready); return }
+        // Aún cargando (o falló): se avisa y se espera solo lo que falte
+        message = "Preparando el mix de ${a.name}…"
         viewModelScope.launch {
-            val a = card.artist
-            val tracks = runCatching {
-                // Cada vez, un orden distinto (y si falló la carga, se intenta de nuevo)
-                val list = if (mixPlayed || mixTracks == null) withContext(Dispatchers.IO) { DirectYouTube.artistTracks(a) }
-                else mixTracks!!.await()
-                list.shuffled()
+            val list = runCatching {
+                val job = mixTracks
+                val got = if (job != null) job.await() else emptyList()
+                got.ifEmpty { withContext(Dispatchers.IO) { DirectYouTube.artistTracks(a) } }
             }.getOrDefault(emptyList())
-            if (tracks.isEmpty()) { message = "No se pudo preparar el mix de ${a.name}"; return@launch }
-            mixPlayed = true
-            if (radio) toggleRadio() // el mix es solo del artista
-            playList(tracks, 0)
-            message = "Mix de ${a.name}: ${tracks.size} canciones"
+            if (list.isEmpty()) { message = "No se pudo preparar el mix de ${a.name}"; return@launch }
+            mixTracks = CompletableDeferred(list)
+            startMix(a, list.shuffled())
         }
+    }
+
+    private fun startMix(a: DirectYouTube.Artist, order: List<Track>) {
+        if (radio) toggleRadio() // el mix es solo del artista
+        playList(order, 0)
+        message = "Mix de ${a.name}: ${order.size} canciones"
+        // La próxima vez, otro orden, ya preparado (con las canciones ya cargadas: sin volver a YouTube)
+        mixOrder = null
+        prepareMixOrder(a, order)
     }
 
     /** Búsqueda mientras escribes (como Spotify): se lanza al dejar de escribir 0,45 s. */
