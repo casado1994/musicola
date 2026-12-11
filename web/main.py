@@ -510,6 +510,102 @@ async def _direct_radio(vid: str) -> list[dict]:
     return _panel(j, vid)
 
 
+# ---- Mix de un artista ----
+# Al buscar, se mira si la búsqueda es un artista (YouTube Music, filtro «Artistas»). Si lo es,
+# su mix son sus canciones: la lista «Canciones» de su página de artista (o el botón «Aleatorio»),
+# mezcladas. Si no se puede, se hace con la búsqueda de canciones filtrada por ese artista.
+ARTISTS_FILTER = "EgWKAQIgAWoMEA4QChADEAQQCRAF"
+
+
+def _norm(s: str) -> str:
+    import unicodedata
+    s = unicodedata.normalize("NFKD", (s or "").lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def _same_artist(query: str, name: str) -> bool:
+    """¿La búsqueda es (casi) el nombre del artista? «bad bunny» ~ «Bad Bunny», «rosalia» ~ «ROSALÍA»."""
+    q, n = _norm(query), _norm(name)
+    if not q or not n:
+        return False
+    if q == n or q.replace(" ", "") == n.replace(" ", ""):
+        return True
+    qt, nt = set(q.split()), set(n.split())
+    # Todas las palabras del artista están en la búsqueda y la búsqueda no añade mucho más
+    return nt <= qt and len(qt - nt) <= 1 and len(n) >= 3
+
+
+async def _find_artist(q: str) -> dict | None:
+    j = await _innertube("music.youtube.com", "search", MUSIC_CLIENT, {"query": q, "params": ARTISTS_FILTER})
+    found = []
+
+    def item(o):
+        r = o.get("musicResponsiveListItemRenderer")
+        if not r or found:
+            return
+        be = (r.get("navigationEndpoint") or {}).get("browseEndpoint") or {}
+        bid = be.get("browseId") or ""
+        if not bid.startswith("UC"):
+            return
+        cols = r.get("flexColumns") or []
+        name = _text(((cols[0] if cols else {}).get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text"))
+        thumbs = (((r.get("thumbnail") or {}).get("musicThumbnailRenderer") or {}).get("thumbnail") or {}).get("thumbnails") or []
+        found.append({"id": bid, "name": name, "thumb": thumbs[-1]["url"] if thumbs else ""})
+
+    _walk(j, item)
+    return found[0] if found and _same_artist(q, found[0]["name"]) else None
+
+
+async def _playlist_tracks(pid: str) -> list[dict]:
+    j = await _innertube("music.youtube.com", "next", MUSIC_CLIENT, {"playlistId": pid, "isAudioOnly": True})
+    return _panel(j, "")
+
+
+async def _artist_songs(artist: dict) -> tuple[list[dict], str]:
+    """Canciones del artista y de dónde salen (para diagnóstico)."""
+    j = await _innertube("music.youtube.com", "browse", MUSIC_CLIENT, {"browseId": artist["id"]})
+    songs_list, shuffle, shelf = [], [], []
+
+    def look(o):
+        sh = o.get("musicShelfRenderer")
+        if sh:
+            # La estantería «Canciones»: su «Ver todo» lleva a la lista completa (VL…)
+            bid = ((((sh.get("bottomEndpoint") or {}).get("browseEndpoint")) or {}).get("browseId")
+                   or ((((sh.get("title") or {}).get("runs") or [{}])[0].get("navigationEndpoint") or {})
+                       .get("browseEndpoint") or {}).get("browseId") or "")
+            if bid.startswith("VL"):
+                songs_list.append(bid[2:])
+            def song(x):
+                r = x.get("musicResponsiveListItemRenderer")
+                if r:
+                    vid = (r.get("playlistItemData") or {}).get("videoId")
+                    cols = r.get("flexColumns") or []
+                    title = _text(((cols[0] if cols else {}).get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text"))
+                    if vid:
+                        shelf.append(_track(vid, title, artist["name"], None))
+            _walk(sh.get("contents") or [], song)
+        wp = o.get("watchPlaylistEndpoint")
+        if isinstance(wp, dict) and wp.get("playlistId") and not wp["playlistId"].startswith("RDEM"):
+            shuffle.append(wp["playlistId"])
+
+    _walk(j, look)
+    for pid, origin in [*((p, "lista de canciones") for p in songs_list[:1]), *((p, "botón aleatorio") for p in shuffle[:1])]:
+        try:
+            tracks = await _playlist_tracks(pid)
+            if len(tracks) >= 5:
+                return tracks, origin
+        except Exception as e:
+            print(f"[musicola] mix de {artist['name']}: {origin} falló: {e}", flush=True)
+    return shelf, "estantería del artista"
+
+
+def _by_artist(tracks: list[dict], name: str) -> list[dict]:
+    n = _norm(name)
+    mine = [t for t in tracks if n and n in _norm(t.get("channel", ""))]
+    return mine if len(mine) >= 5 else tracks
+
+
 _VIDEO_ERRORS = ("edad", "age", "privad", "private", "no está disponible", "unavailable",
                  "not available", "eliminado", "removed", "copyright", "miembros", "members", "en directo", "live")
 
@@ -777,6 +873,41 @@ async def track_info(vid: str):
         return _track(vid, info.get("title"), info.get("channel") or info.get("uploader"), info.get("duration"))
     except Exception as e:
         raise HTTPException(502, f"No se pudo obtener la canción: {e}") from e
+
+
+_artist_cache: dict[str, tuple[float, dict]] = {}
+
+
+@app.get("/api/artist")
+async def artist_mix(q: str = Query(..., min_length=2, max_length=200), n: int = Query(50, ge=5, le=100)):
+    """Si la búsqueda es un artista: {artist, thumb, tracks (mezcladas), origen}; si no, {}."""
+    import random
+    key = q.strip().lower()
+    hit = _artist_cache.get(key)
+    if hit and hit[0] > time.time():
+        data = dict(hit[1])
+    else:
+        data = {}
+        try:
+            artist = await _find_artist(q)
+            if artist:
+                tracks, origin = await _artist_songs(artist)
+                if len(tracks) < 10:  # poco: se completa con la búsqueda de canciones
+                    extra = _by_artist(await _direct_search(artist["name"], songs=True), artist["name"])
+                    tracks, origin = _dedupe(tracks + extra), origin + " + búsqueda"
+                tracks = _by_artist(_dedupe(tracks), artist["name"])
+                if len(tracks) >= 3:
+                    data = {"artist": artist["name"], "thumb": artist["thumb"], "tracks": tracks, "origen": origin}
+        except Exception as e:
+            print(f"[musicola] mix de artista para «{q}» falló: {e}", flush=True)
+        _artist_cache[key] = (time.time() + (3600 if data else 600), data)
+        _trim(_artist_cache, 100)
+        data = dict(data)
+    if data.get("tracks"):
+        tracks = list(data["tracks"])
+        random.shuffle(tracks)  # cada vez, un orden distinto
+        data["tracks"] = tracks[:n]
+    return data
 
 
 _radio_cache: dict[str, tuple[float, list]] = {}

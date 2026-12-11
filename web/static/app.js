@@ -686,7 +686,7 @@ for (const [id, mode] of [["#results", "results"], ["#queue", "queue"], ["#favs"
 document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => {
   document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("active", x === b));
   for (const id of ["results", "queue", "favs", "lists"]) $("#" + id).classList.toggle("hidden", id !== b.dataset.tab);
-  currentTab = b.dataset.tab; updateQueueBar();
+  currentTab = b.dataset.tab; updateQueueBar(); renderArtistCard();
   // Al mirar la cola o los favoritos, se preparan sus canciones
   if (b.dataset.tab === "queue") prefetchMany(state.queue.slice(Math.max(0, state.index), state.index + 6).map((t) => t.id));
   if (b.dataset.tab === "favs") prefetchMany(state.favs.slice(0, 6).map((t) => t.id));
@@ -783,6 +783,7 @@ async function runSearch(q, { typing = false } = {}) {
   if (linkId) { if (!typing) { $("#q").value = ""; openShared(linkId, true); } return; }
   const seq = ++searchSeq; // si llega una búsqueda más nueva, esta se descarta
   if (!typing) { $("#q").blur(); state.results = []; renderAll(); }
+  if (artistMix && artistMix.q !== q) { artistMix = null; renderArtistCard(); }
   if (currentTab !== "results") document.querySelector('.tabs button[data-tab="results"]').click();
   if (!state.results.length) setStatus("Buscando…");
   try {
@@ -798,6 +799,9 @@ async function runSearch(q, { typing = false } = {}) {
     const results = await r.json();
     if (seq !== searchSeq) return;
     state.results = results;
+    // ¿Es un artista? Entonces se ofrece su mix encima de los resultados
+    if (typing) setTimeout(() => { if (seq === searchSeq) loadArtistMix(q, seq); }, 1500);
+    else loadArtistMix(q, seq);
     // Como Spotify: el servidor prepara los primeros segundos de TODOS los resultados, de arriba abajo
     // Los 6 primeros (con más, YouTube nos toma por bot). Si se está escribiendo, solo cuando
     // los resultados llevan 1,5 s sin cambiar, para no precargar cada letra.
@@ -1216,3 +1220,45 @@ async function pastePlaylist() {
   if (input) { input.removeAttribute("maxlength"); input.placeholder = "Pega aquí el enlace de la lista"; input.value = ""; }
 }
 $("#pl-paste").onclick = pastePlaylist;
+
+// ---------- Mix de un artista ----------
+// Si lo buscado es un artista, encima de los resultados aparece «Mix de <artista>»: sus
+// canciones en orden aleatorio (el servidor las saca de su página de YouTube Music).
+let artistMix = null; // {q, artist, thumb, tracks}
+async function loadArtistMix(q, seq) {
+  try {
+    const r = await fetch(withToken(`/api/artist?q=${encodeURIComponent(q)}`));
+    if (!r.ok || seq !== searchSeq) return;
+    const d = await r.json();
+    if (seq !== searchSeq) return;
+    artistMix = d && d.tracks && d.tracks.length ? { q, ...d } : null;
+  } catch { artistMix = null; }
+  renderArtistCard();
+}
+function renderArtistCard() {
+  const el = $("#artist-card");
+  const show = !!artistMix && currentTab === "results";
+  el.classList.toggle("hidden", !show);
+  if (!show) return;
+  const m = artistMix;
+  el.innerHTML = `
+    <div class="artist-photo">${m.thumb ? `<img src="${esc(m.thumb)}" alt="" referrerpolicy="no-referrer">` : icon("radio")}</div>
+    <div class="meta"><div class="title">Mix de ${esc(m.artist)}</div><div class="sub">${m.tracks.length} canciones · orden aleatorio</div></div>
+    <button class="artist-play" title="Reproducir el mix">${icon("play")}</button>`;
+  el.onclick = () => playArtistMix();
+}
+async function playArtistMix() {
+  if (!artistMix) return;
+  // Cada vez, un orden distinto
+  let tracks = artistMix.tracks;
+  try {
+    const r = await fetch(withToken(`/api/artist?q=${encodeURIComponent(artistMix.q)}`));
+    const d = r.ok ? await r.json() : null;
+    if (d && d.tracks && d.tracks.length) tracks = d.tracks;
+  } catch {}
+  state.radio = false;
+  shuffleNext = null;
+  state.queue = tracks.map((t) => ({ ...t }));
+  playIndex(0);
+  toast(`Mix de ${artistMix.artist}: ${tracks.length} canciones`);
+}
