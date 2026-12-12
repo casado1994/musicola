@@ -422,7 +422,7 @@ object DirectYouTube {
     /** Estanterías de listas de YouTube Music: éxitos de España, novedades, estados de ánimo… */
     fun musicHome(): List<HomeShelf> {
         val all = mutableListOf<HomeShelf>()
-        for (bid in listOf("FEmusic_charts", "FEmusic_new_releases", "FEmusic_moods_and_genres", "FEmusic_home")) {
+        for (bid in listOf("FEmusic_charts", "FEmusic_moods_and_genres", "FEmusic_home")) {
             runCatching {
                 val body = JSONObject().put("browseId", bid)
                 if (bid == "FEmusic_charts") body.put("formData", JSONObject().put("selectedValues", JSONArray().put("ES")))

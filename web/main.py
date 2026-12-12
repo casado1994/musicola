@@ -887,7 +887,8 @@ async def _music_home() -> dict:
     if hit and hit[0] > time.time():
         return hit[1]
     shelves = []
-    for bid in ("FEmusic_charts", "FEmusic_new_releases", "FEmusic_moods_and_genres", "FEmusic_home"):
+    # (sin FEmusic_new_releases: YouTube las da del país del servidor, no de España)
+    for bid in ("FEmusic_charts", "FEmusic_moods_and_genres", "FEmusic_home"):
         try:
             body = {"browseId": bid}
             if bid == "FEmusic_charts":  # los de España (si no, YouTube usa el país del servidor)
