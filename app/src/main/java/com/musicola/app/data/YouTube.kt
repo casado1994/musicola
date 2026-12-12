@@ -70,8 +70,36 @@ object YouTube {
         }
     }
 
-    /** Todas las canciones de una playlist de YouTube (vía directa; NewPipe de reserva). */
+    private val serverHttp by lazy {
+        Net.http.newBuilder().callTimeout(6, java.util.concurrent.TimeUnit.SECONDS).build()
+    }
+
+    /**
+     * La lista desde el servidor de Musicola: tiene ya preparadas las del Inicio (al pulsar,
+     * llegan al momento). null si no responde: entonces se pide directamente a YouTube.
+     */
+    private fun serverPlaylist(id: String, limit: Int): DirectYouTube.YtPlaylist? = runCatching {
+        val req = okhttp3.Request.Builder().url("${PlaylistLink.WEB}/api/playlist/$id?n=$limit")
+            .header("User-Agent", "Musicola-APK").build()
+        serverHttp.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) return@use null
+            val o = org.json.JSONObject(r.body?.string() ?: return@use null)
+            val arr = o.optJSONArray("tracks") ?: return@use null
+            val tracks = (0 until arr.length()).mapNotNull { i ->
+                val t = arr.optJSONObject(i) ?: return@mapNotNull null
+                val vid = t.optString("id")
+                if (vid.length != 11) null
+                else Track(vid, t.optString("title"), t.optString("channel"),
+                    "https://i.ytimg.com/vi/$vid/hqdefault.jpg", t.optLong("duration", 0))
+            }
+            if (tracks.isEmpty()) null
+            else DirectYouTube.YtPlaylist(id, o.optString("title"), o.optString("author"), tracks)
+        }
+    }.onFailure { android.util.Log.w("Musicola", "Lista $id del servidor: ${it.message}") }.getOrNull()
+
+    /** Todas las canciones de una playlist de YouTube (servidor de Musicola; directa y NewPipe de reserva). */
     suspend fun playlist(id: String, limit: Int = 500): DirectYouTube.YtPlaylist = withContext(Dispatchers.IO) {
+        serverPlaylist(id, limit)?.let { return@withContext it }
         val direct = runCatching { DirectYouTube.playlist(id, limit) }
             .onFailure { android.util.Log.w("Musicola", "Lista directa falló: ${it.message}") }.getOrNull()
         if (direct != null && direct.tracks.isNotEmpty()) {

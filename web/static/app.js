@@ -1392,14 +1392,18 @@ async function searchYtLists(q, { typing = false } = {}) {
 }
 
 const ytCache = new Map(); // id → lista ya cargada
-async function loadYtList(p) {
-  if (ytCache.has(p.id)) return ytCache.get(p.id);
-  const r = await fetch(withToken(`/api/playlist/${encodeURIComponent(p.id)}`));
-  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `error ${r.status}`);
-  const d = await r.json();
-  const list = { id: p.id, title: d.title || p.title || "", author: d.author || p.author || "", tracks: d.tracks || [] };
-  ytCache.set(p.id, list);
-  return list;
+function loadYtList(p) {
+  // Se guarda la promesa: si se toca (pointerdown) y luego se suelta (click), una sola petición
+  if (ytCache.has(p.id)) return Promise.resolve(ytCache.get(p.id));
+  const go = (async () => {
+    const r = await fetch(withToken(`/api/playlist/${encodeURIComponent(p.id)}`));
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `error ${r.status}`);
+    const d = await r.json();
+    return { id: p.id, title: d.title || p.title || "", author: d.author || p.author || "", tracks: d.tracks || [] };
+  })();
+  ytCache.set(p.id, go);
+  go.then((list) => ytCache.set(p.id, list), () => ytCache.delete(p.id));
+  return go;
 }
 async function openYtList(p, { play = false, from = null } = {}) {
   if (!play) yt.from = from;
@@ -1622,6 +1626,12 @@ $("#home").addEventListener("click", (e) => {
   if (h === "yt") { const p = homeData.shelves[+b.dataset.s].items[+b.dataset.i]; return openYtList({ id: p.id, title: p.title, author: p.sub }, { from: "home" }); }
   if (h === "pl") { openListId = b.dataset.id; renderAll(); return document.querySelector('.tabs button[data-tab="lists"]').click(); }
 });
+// Al tocar una lista del Inicio se empieza a cargar ya (antes de levantar el dedo)
+$("#home").addEventListener("pointerdown", (e) => {
+  const c = e.target.closest('[data-h="yt"]'); if (!c || !homeData) return;
+  const p = homeData.shelves[+c.dataset.s]?.items[+c.dataset.i];
+  if (p && !ytCache.has(p.id)) loadYtList({ id: p.id, title: p.title, author: p.sub }).catch(() => {});
+}, { passive: true });
 audio.addEventListener("play", () => { if (currentTab === "home") renderHome(); });
 audio.addEventListener("pause", () => { if (currentTab === "home") renderHome(); });
 $("#results").classList.add("hidden");

@@ -919,6 +919,8 @@ async def _music_home() -> dict:
     data = {"shelves": final[:6]}
     if final:
         _home_cache["home"] = (time.time() + 3600, data)
+        ids = [i["id"] for sh in data["shelves"] for i in sh["items"]]
+        asyncio.get_running_loop().create_task(_warm_home_lists(ids))
     return data
 
 
@@ -1313,9 +1315,33 @@ async def yt_playlist(pid: str, n: int = Query(500, ge=1, le=1000)):
     hit = _pl_cache.get(pid)
     if hit and hit[0] > time.time():
         return {**hit[1], "tracks": hit[1]["tracks"][:n]}
+    # Si ya se está cargando (p. ej. la preparación del Inicio), se espera a esa misma carga
+    job = _pl_loading.get(pid)
+    if job is None:
+        job = asyncio.ensure_future(_load_playlist(pid, n))
+        _pl_loading[pid] = job
+        job.add_done_callback(lambda f, p=pid: _pl_loading.pop(p, None))
+    data = await asyncio.shield(job)
+    return {**data, "tracks": data["tracks"][:n]}
+
+
+_pl_loading: dict[str, asyncio.Future] = {}
+# Mezclas automáticas de YouTube Music (radio de artista, «mi mix»…): no tienen página de lista
+_RADIO_PREFIXES = ("RDAO", "RDEM", "RDAMVM", "RDMM", "RDAT", "RDGM")
+
+
+async def _load_playlist(pid: str, n: int = 500) -> dict:
     data = None
+    if pid.startswith(_RADIO_PREFIXES):
+        try:
+            t = await _playlist_tracks(pid)
+            if t:
+                data = {"title": "", "author": "", "tracks": t}
+        except Exception as e:
+            print(f"[musicola] mezcla {pid} falló: {e}", flush=True)
     try:
-        data = await _direct_playlist(pid, n)
+        if not data:
+            data = await _direct_playlist(pid, n)
     except Exception as e:
         print(f"[musicola] lista {pid} directa falló: {e}", flush=True)
     if not data or not data["tracks"]:
@@ -1334,9 +1360,27 @@ async def yt_playlist(pid: str, n: int = Query(500, ge=1, le=1000)):
     if not data["tracks"]:
         raise HTTPException(404, "La lista está vacía o es privada")
     data = {"id": pid, **data}
-    _pl_cache[pid] = (time.time() + 1800, data)
-    _trim(_pl_cache, 50)
+    _pl_cache[pid] = (time.time() + 3600, data)
+    _trim(_pl_cache, 200)
     return data
+
+
+async def _warm_home_lists(ids: list[str]):
+    """Prepara por detrás las canciones de las listas del Inicio: al pulsarlas, ya están."""
+    sem = asyncio.Semaphore(3)
+
+    async def one(pid):
+        hit = _pl_cache.get(pid)
+        if hit and hit[0] > time.time() + 600:
+            return
+        async with sem:
+            try:
+                await yt_playlist(pid, 500)
+            except Exception:
+                pass
+    t0 = time.time()
+    await asyncio.gather(*(one(p) for p in ids))
+    print(f"[musicola] inicio: {len(ids)} listas preparadas en {time.time() - t0:.1f}s", flush=True)
 
 
 @app.get("/api/home")

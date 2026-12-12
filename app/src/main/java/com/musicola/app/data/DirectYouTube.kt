@@ -237,6 +237,7 @@ object DirectYouTube {
     data class YtPlaylist(val id: String, val title: String, val author: String, val tracks: List<Track>)
 
     private val PL_RE = Regex("^[A-Za-z0-9_-]{10,64}$")
+    private val RADIO_PREFIXES = listOf("RDAO", "RDEM", "RDAMVM", "RDMM", "RDAT", "RDGM")
 
     private fun thumbOf(sources: JSONArray?): String {
         if (sources == null) return ""
@@ -348,6 +349,14 @@ object DirectYouTube {
     fun playlist(pid: String, limit: Int = 500): YtPlaylist {
         var title = ""; var author = ""
         val tracks = mutableListOf<Track>()
+        // Mezclas automáticas de YouTube Music (radio de artista…): no tienen página de lista
+        if (RADIO_PREFIXES.any { pid.startsWith(it) }) {
+            runCatching {
+                tracks += panel(innertube("music.youtube.com", "next", MUSIC,
+                    JSONObject().put("playlistId", pid).put("isAudioOnly", true)), "")
+            }
+            if (tracks.isNotEmpty()) return YtPlaylist(pid, "", "", dedupe(tracks).take(limit))
+        }
         try {
             val j = innertube("www.youtube.com", "browse", WEB, JSONObject().put("browseId", "VL$pid"))
             plHeader(j).let { title = it.first; author = it.second }
