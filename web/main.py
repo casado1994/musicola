@@ -902,15 +902,23 @@ HOME_TOPICS = (
 )
 
 
+FEATURED_PL_FILTER = "EgeKAQQoADgBagwQDhAKEAMQBBAJEAU="   # listas destacadas de YouTube Music
+COMMUNITY_PL_FILTER = "EgeKAQQoAEABagwQDhAKEAMQBBAJEAU="  # listas de la comunidad
+
+
 async def _music_playlists_for(q: str) -> list[dict]:
-    """Listas de YouTube Music (destacadas y de la comunidad) para una búsqueda."""
-    j = await _innertube("music.youtube.com", "search", MUSIC_CLIENT, {"query": q})
+    """Listas de YouTube Music para una búsqueda: primero las destacadas (oficiales), si no
+    bastan, también las de la comunidad."""
     items = []
-    def look(o):
-        sh = o.get("musicShelfRenderer") or o.get("musicCardShelfRenderer")
-        if isinstance(sh, dict):
-            items.extend(_shelf_items(sh))
-    _walk(j, look)
+    for params in (FEATURED_PL_FILTER, COMMUNITY_PL_FILTER):
+        j = await _innertube("music.youtube.com", "search", MUSIC_CLIENT, {"query": q, "params": params})
+        def look(o):
+            sh = o.get("musicShelfRenderer") or o.get("musicCardShelfRenderer")
+            if isinstance(sh, dict):
+                items.extend(_shelf_items(sh))
+        _walk(j, look)
+        if len(items) >= 8:
+            break
     seen, out = set(), []
     for it in items:
         if it["id"] not in seen and not it["id"].startswith(_RADIO_PREFIXES):
@@ -1465,6 +1473,22 @@ async def diag_vista(request: Request, list_: str = Query("", alias="list")):
 @app.get("/diag/inicio")
 async def diag_inicio():
     _home_cache.clear()
+    prueba = {}
+    for params in (FEATURED_PL_FILTER, COMMUNITY_PL_FILTER, None):
+        try:
+            body = {"query": "pop en español"}
+            if params:
+                body["params"] = params
+            j = await _innertube("music.youtube.com", "search", MUSIC_CLIENT, body)
+            from collections import Counter
+            keys = Counter()
+            _walk(j, lambda o: keys.update(k for k in o if k.endswith("Renderer")))
+            got = []
+            _walk(j, lambda o: got.extend(_shelf_items(o["musicShelfRenderer"])) if isinstance(o.get("musicShelfRenderer"), dict) else None)
+            prueba[params or "sin filtro"] = {"listas": len(got), "primeras": [g["title"] + " | " + g["id"] + " | " + g["sub"] for g in got[:3]],
+                                              "tipos": dict(keys.most_common(12))}
+        except Exception as e:
+            prueba[params or "sin filtro"] = str(e)
     d = await _music_home()
     sug = []
     try:
@@ -1473,7 +1497,7 @@ async def diag_inicio():
         sug = [f"error: {e}"]
     return {"estanterias": [{"titulo": s["title"], "de": s.get("from"), "n": len(s["items"]),
                              "primeras": [i["title"] + " | " + i["id"] for i in s["items"][:3]]} for s in d["shelves"]],
-            "sugerencias_estop": sug}
+            "sugerencias_estop": sug, "prueba_temas": prueba}
 
 
 _radio_cache: dict[str, tuple[float, list]] = {}
