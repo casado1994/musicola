@@ -608,6 +608,194 @@ def _by_artist(tracks: list[dict], name: str) -> list[dict]:
     return mine if len(mine) >= 5 else tracks
 
 
+# ---- Listas de YouTube ----
+# Buscar listas (filtro «Listas de reproducción» de YouTube) y leer todas sus canciones
+# (página de la lista y sus continuaciones). Reserva: yt-dlp.
+PLAYLISTS_FILTER = "EgIQAw=="
+PL_RE = re.compile(r"^[A-Za-z0-9_-]{10,64}$")
+
+
+def _thumb_url(sources) -> str:
+    good = [x for x in sources or [] if isinstance(x, dict) and x.get("url")]
+    if not good:
+        return ""
+    u = max(good, key=lambda x: x.get("width") or 0)["url"]
+    return ("https:" + u) if u.startswith("//") else u
+
+
+def _count_of(txt: str) -> int | None:
+    m = re.search(r"(\d[\d.,\s]*)", txt or "")
+    if not m:
+        return None
+    try:
+        return int(re.sub(r"\D", "", m.group(1)))
+    except ValueError:
+        return None
+
+
+def _parse_playlists(j: dict) -> list[dict]:
+    out = []
+
+    def item(o):
+        lv = o.get("lockupViewModel")
+        if isinstance(lv, dict) and lv.get("contentId") and "PLAYLIST" in (lv.get("contentType") or "") \
+                and "PODCAST" not in (lv.get("contentType") or ""):
+            meta = ((lv.get("metadata") or {}).get("lockupMetadataViewModel") or {})
+            title = _text(meta.get("title"))
+            rows = (((meta.get("metadata") or {}).get("contentMetadataViewModel") or {}).get("metadataRows")) or []
+            author = ""
+            for r in rows:
+                for part in r.get("metadataParts") or []:
+                    t = _text(part.get("text"))
+                    if t and not author:
+                        author = t
+                if author:
+                    break
+            img = lv.get("contentImage") or {}
+            srcs, badges = [], []
+
+            def look(x):
+                im = x.get("image")
+                if isinstance(im, dict) and im.get("sources") and not srcs:
+                    srcs.extend(im["sources"])
+                b = x.get("thumbnailBadgeViewModel")
+                if isinstance(b, dict) and b.get("text"):
+                    badges.append(b["text"])
+            _walk(img, look)
+            count = next((c for c in (_count_of(b) for b in badges) if c), None)
+            out.append({"id": lv["contentId"], "title": title or "Lista", "author": author,
+                        "count": count, "thumb": _thumb_url(srcs)})
+            return
+        pr = o.get("playlistRenderer")
+        if isinstance(pr, dict) and pr.get("playlistId"):
+            thumbs = []
+            for t in pr.get("thumbnails") or []:
+                thumbs.extend((t or {}).get("thumbnails") or [])
+            out.append({"id": pr["playlistId"], "title": _text(pr.get("title")) or "Lista",
+                        "author": _text(pr.get("shortBylineText") or pr.get("longBylineText")),
+                        "count": _count_of(str(pr.get("videoCount") or _text(pr.get("videoCountText")))),
+                        "thumb": _thumb_url(thumbs)})
+
+    _walk(j, item)
+    seen, res = set(), []
+    for p in out:
+        if p["id"] not in seen and PL_RE.match(p["id"]):
+            seen.add(p["id"])
+            res.append(p)
+    return res
+
+
+def _parse_pl_videos(j: dict) -> tuple[list[dict], str | None]:
+    tracks, token = [], []
+
+    def item(o):
+        v = o.get("playlistVideoRenderer")
+        if isinstance(v, dict) and v.get("videoId"):
+            if v.get("isPlayable") is False:
+                return
+            secs = v.get("lengthSeconds")
+            tracks.append(_track(v["videoId"], _text(v.get("title")),
+                                 _text(v.get("shortBylineText")),
+                                 int(secs) if str(secs or "").isdigit() else _secs(_text(v.get("lengthText")))))
+            return
+        lv = o.get("lockupViewModel")
+        if isinstance(lv, dict) and lv.get("contentId") and (lv.get("contentType") or "").endswith("VIDEO"):
+            meta = ((lv.get("metadata") or {}).get("lockupMetadataViewModel") or {})
+            rows = (((meta.get("metadata") or {}).get("contentMetadataViewModel") or {}).get("metadataRows")) or []
+            parts = [_text(p.get("text")) for r in rows for p in r.get("metadataParts") or []]
+            tracks.append(_track(lv["contentId"], _text(meta.get("title")), parts[0] if parts else "", None))
+            return
+        c = o.get("continuationItemRenderer")
+        if isinstance(c, dict):
+            tok = (((c.get("continuationEndpoint") or {}).get("continuationCommand")) or {}).get("token")
+            if tok:
+                token.append(tok)
+
+    _walk(j, item)
+    return tracks, (token[-1] if token else None)
+
+
+def _pl_header(j: dict) -> dict:
+    md = ((j.get("metadata") or {}).get("playlistMetadataRenderer")) or {}
+    title = md.get("title") or ""
+    author = ""
+    def look(o):
+        nonlocal title, author
+        h = o.get("pageHeaderViewModel")
+        if isinstance(h, dict):
+            title = title or _text(h.get("title", {}).get("dynamicTextViewModel", {}).get("text") if isinstance(h.get("title"), dict) else h.get("title"))
+        po = o.get("playlistHeaderRenderer")
+        if isinstance(po, dict):
+            title = title or _text(po.get("title"))
+            author = author or _text(po.get("ownerText"))
+    _walk(j.get("header") or {}, look)
+    if not author:
+        found = []
+        def own(o):
+            if found:
+                return
+            r = o.get("contentMetadataViewModel")
+            if isinstance(r, dict):
+                for row in r.get("metadataRows") or []:
+                    for p in row.get("metadataParts") or []:
+                        t = _text(p.get("text"))
+                        if t:
+                            found.append(t)
+                            return
+        _walk(j.get("header") or {}, own)
+        author = found[0].removeprefix("de ").removeprefix("by ") if found else ""
+    return {"title": title, "author": author}
+
+
+async def _direct_search_playlists(q: str) -> list[dict]:
+    j = await _innertube("www.youtube.com", "search", WEB_CLIENT, {"query": q, "params": PLAYLISTS_FILTER})
+    return _parse_playlists(j)
+
+
+async def _direct_playlist(pid: str, limit: int = 500) -> dict:
+    j = await _innertube("www.youtube.com", "browse", WEB_CLIENT, {"browseId": "VL" + pid})
+    head = _pl_header(j)
+    tracks, token = _parse_pl_videos(j)
+    pages = 0
+    while token and len(tracks) < limit and pages < 10:
+        pages += 1
+        c = await _innertube("www.youtube.com", "browse", WEB_CLIENT, {"continuation": token})
+        more, token = _parse_pl_videos(c)
+        if not more:
+            break
+        tracks += more
+    return {**head, "tracks": _dedupe(tracks)[:limit]}
+
+
+def _playlists_sync(q: str) -> list[dict]:
+    from urllib.parse import quote
+    url = f"https://www.youtube.com/results?search_query={quote(q)}&sp={quote(PLAYLISTS_FILTER)}"
+    with yt_dlp.YoutubeDL(_ydl_opts(extract_flat=True, playlistend=20)) as ydl:
+        res = ydl.extract_info(url, download=False)
+    out = []
+    for e in res.get("entries") or []:
+        pid = (e or {}).get("id") or ""
+        if PL_RE.match(pid) and not ID_RE.match(pid):
+            th = (e.get("thumbnails") or [{}])[-1].get("url", "")
+            out.append({"id": pid, "title": e.get("title") or "Lista",
+                        "author": e.get("channel") or e.get("uploader") or "",
+                        "count": e.get("playlist_count"), "thumb": th})
+    return out
+
+
+def _playlist_sync(pid: str, limit: int) -> dict:
+    url = f"https://www.youtube.com/playlist?list={pid}"
+    with yt_dlp.YoutubeDL(_ydl_opts(extract_flat=True, noplaylist=False, playlistend=limit)) as ydl:
+        res = ydl.extract_info(url, download=False)
+    tracks = []
+    for e in res.get("entries") or []:
+        vid = (e or {}).get("id")
+        if vid and ID_RE.match(vid):
+            tracks.append(_track(vid, e.get("title"), e.get("channel") or e.get("uploader") or "", e.get("duration")))
+    return {"title": res.get("title") or "", "author": res.get("channel") or res.get("uploader") or "",
+            "tracks": _dedupe(tracks)}
+
+
 _VIDEO_ERRORS = ("edad", "age", "privad", "private", "no está disponible", "unavailable",
                  "not available", "eliminado", "removed", "copyright", "miembros", "members", "en directo", "live")
 
@@ -942,6 +1130,66 @@ async def artist_mix(id: str = Query(..., pattern=r"^UC[\w-]{10,40}$"), name: st
         _mix_tasks.pop(id, None)
         raise HTTPException(502, f"No se pudo preparar el mix: {e}") from e
     return {"tracks": tracks[:n]}
+
+
+_pl_search_cache: dict[str, tuple[float, list]] = {}
+_pl_cache: dict[str, tuple[float, dict]] = {}
+
+
+@app.get("/api/playlists")
+async def search_playlists(q: str = Query(..., min_length=1, max_length=200)):
+    """Listas de reproducción de YouTube que coinciden con la búsqueda."""
+    key = q.strip().lower()
+    hit = _pl_search_cache.get(key)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    res = []
+    try:
+        res = await _direct_search_playlists(q)
+    except Exception as e:
+        print(f"[musicola] búsqueda de listas directa falló: {e}", flush=True)
+    if not res:
+        try:
+            res = await asyncio.to_thread(_playlists_sync, q)
+        except Exception as e:
+            raise HTTPException(502, f"Error buscando listas: {e}") from e
+    _pl_search_cache[key] = (time.time() + 600, res)
+    _trim(_pl_search_cache, 100)
+    return res
+
+
+@app.get("/api/playlist/{pid}")
+async def yt_playlist(pid: str, n: int = Query(500, ge=1, le=1000)):
+    """Las canciones de una lista de YouTube (todas, hasta n)."""
+    if not PL_RE.match(pid):
+        raise HTTPException(400, "Lista no válida")
+    hit = _pl_cache.get(pid)
+    if hit and hit[0] > time.time():
+        return {**hit[1], "tracks": hit[1]["tracks"][:n]}
+    data = None
+    try:
+        data = await _direct_playlist(pid, n)
+    except Exception as e:
+        print(f"[musicola] lista {pid} directa falló: {e}", flush=True)
+    if not data or not data["tracks"]:
+        # Mixes y listas automáticas (RD…): la cola de «siguiente» de YouTube Music
+        try:
+            t = await _playlist_tracks(pid)
+            if t:
+                data = {"title": (data or {}).get("title", ""), "author": (data or {}).get("author", ""), "tracks": t}
+        except Exception as e:
+            print(f"[musicola] lista {pid} (Music) falló: {e}", flush=True)
+    if not data or not data["tracks"]:
+        try:
+            data = await asyncio.to_thread(_playlist_sync, pid, n)
+        except Exception as e:
+            raise HTTPException(502, f"No se pudo abrir la lista: {e}") from e
+    if not data["tracks"]:
+        raise HTTPException(404, "La lista está vacía o es privada")
+    data = {"id": pid, **data}
+    _pl_cache[pid] = (time.time() + 1800, data)
+    _trim(_pl_cache, 50)
+    return data
 
 
 _radio_cache: dict[str, tuple[float, list]] = {}
@@ -1632,6 +1880,34 @@ async def diag_rutas(v: str = "jNQXAC9IVRw"):
                 res["youtube"] = f"falló: {str(e)[:140] or type(e).__name__}"
         out[route.name] = res
     _diag_cache.update(t=time.time(), data=out)
+    return out
+
+
+@app.get("/diag/listas")
+async def diag_listas(q: str = "rock en español", pid: str = ""):
+    """Para comprobar la lectura de listas: qué devuelve YouTube y qué se entiende."""
+    from collections import Counter
+    out = {}
+    try:
+        j = await _innertube("www.youtube.com", "search", WEB_CLIENT, {"query": q, "params": PLAYLISTS_FILTER})
+        keys = Counter()
+        _walk(j, lambda o: keys.update(k for k in o if k.endswith(("Renderer", "ViewModel"))))
+        pls = _parse_playlists(j)
+        out["busqueda"] = {"listas": len(pls), "primeras": pls[:3], "tipos": dict(keys.most_common(25))}
+        pid = pid or (pls[0]["id"] if pls else "")
+    except Exception as e:
+        out["busqueda"] = {"error": str(e)}
+    if pid:
+        try:
+            j = await _innertube("www.youtube.com", "browse", WEB_CLIENT, {"browseId": "VL" + pid})
+            keys = Counter()
+            _walk(j, lambda o: keys.update(k for k in o if k.endswith(("Renderer", "ViewModel"))))
+            t, tok = _parse_pl_videos(j)
+            full = await _direct_playlist(pid, 300)
+            out["lista"] = {"id": pid, "cabecera": _pl_header(j), "primera_pagina": len(t), "continuacion": bool(tok),
+                            "total": len(full["tracks"]), "primeras": full["tracks"][:3], "tipos": dict(keys.most_common(25))}
+        except Exception as e:
+            out["lista"] = {"error": str(e)}
     return out
 
 
