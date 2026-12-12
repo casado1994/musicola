@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
-  <link rel="stylesheet" href="/style.css?v=45">
+  <link rel="stylesheet" href="/style.css?v=47">
 </head>
 <body>
   <header>
@@ -18,6 +18,7 @@
     <form id="search-form" autocomplete="off">
       <input id="q" type="search" placeholder="Buscar canción, artista…" enterkeyhint="search">
       <button id="btn-voice" type="button" class="voice-btn hidden" title="Buscar con la voz" aria-label="Buscar con la voz"></button>
+      <ul id="suggest" class="suggest hidden" role="listbox"></ul>
     </form>
   </header>
   <div class="modes" role="radiogroup" aria-label="Tipo de búsqueda">
@@ -27,13 +28,15 @@
   </div>
 
   <nav class="tabs">
-    <button data-tab="results" class="active">Resultados</button>
+    <button data-tab="home" class="active">Inicio</button>
+    <button data-tab="results">Resultados</button>
     <button data-tab="queue">Cola <span id="queue-count"></span></button>
     <button data-tab="favs">Favoritos</button>
     <button data-tab="lists">Listas <span id="lists-count"></span></button>
   </nav>
 
   <main>
+    <section id="home" class="home"></section>
     <div id="artist-card" class="artist-card hidden" role="button" tabindex="0"></div>
     <ul id="ytlists" class="list hidden"></ul>
     <div id="ytpl-head" class="pl-head hidden">
@@ -43,7 +46,7 @@
       <button id="ytpl-play" class="icon small" title="Reproducir todo"></button>
       <button id="ytpl-save" class="icon small" title="Guardar en mis listas"></button>
     </div>
-    <ul id="results" class="list"></ul>
+    <ul id="results" class="list hidden"></ul>
     <div id="queue-bar" class="list-bar hidden">
       <button id="btn-clear-queue" class="text-btn">Vaciar cola</button>
     </div>
@@ -107,6 +110,6 @@
   <div id="toast" class="toast" role="status"></div>
 
   <audio id="audio" preload="auto"></audio>
-  <script src="/app.js?v=45"></script>
+  <script src="/app.js?v=47"></script>
 </body>
 </html>

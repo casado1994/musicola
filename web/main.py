@@ -889,7 +889,10 @@ async def _music_home() -> dict:
     shelves = []
     for bid in ("FEmusic_charts", "FEmusic_new_releases", "FEmusic_moods_and_genres", "FEmusic_home"):
         try:
-            j = await _innertube("music.youtube.com", "browse", MUSIC_CLIENT, {"browseId": bid})
+            body = {"browseId": bid}
+            if bid == "FEmusic_charts":  # los de España (si no, YouTube usa el país del servidor)
+                body["formData"] = {"selectedValues": ["ES"]}
+            j = await _innertube("music.youtube.com", "browse", MUSIC_CLIENT, body)
             got = _shelves(j)
             for sh in got:
                 sh["from"] = bid

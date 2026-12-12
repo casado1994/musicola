@@ -55,11 +55,15 @@ const state = {
   mode: load("mode", "songs"), // "songs" (YouTube Music), "videos" (YouTube) o "playlists" (listas de YouTube)
   played: load("played", []), // ids escuchados recientemente (para que la radio no repita)
   results: [],
+  history: load("history", []), // últimas canciones escuchadas (sin repetir), para el Inicio
+  artistStats: load("artistStats", {}), // artista → {name, n, last, thumb}: tus artistas más escuchados
+  searches: load("searches", []), // búsquedas recientes
 };
 const persist = () => {
   save("queue", state.queue); save("index", state.index); save("favs", state.favs); save("playlists", state.playlists);
   save("shuffle", state.shuffle); save("repeat", state.repeat);
   save("radio", state.radio); save("mode", state.mode); save("played", state.played.slice(-300));
+  save("history", state.history.slice(0, 100)); save("artistStats", state.artistStats); save("searches", state.searches.slice(0, 15));
 };
 
 // ---------- Utilidades ----------
@@ -95,6 +99,7 @@ function renderList(el, tracks, mode) {
 function renderAll() {
   renderList($("#results"), state.results, "results");
   renderYt();
+  if (currentTab === "home" && window.homeReady) renderHome();
   renderList($("#queue"), state.queue, "queue");
   renderList($("#favs"), state.favs, "favs");
   renderPlaylists();
@@ -473,7 +478,7 @@ audio.addEventListener("playing", () => {
   setLoading(false);
   setupMediaButtons(); // iOS: asegura ⏮ ⏭ en la pantalla de bloqueo una vez que suena
   const t = current();
-  if (t && state.played[state.played.length - 1] !== t.id) { state.played.push(t.id); persist(); }
+  if (t && state.played[state.played.length - 1] !== t.id) { state.played.push(t.id); noteListen(t); persist(); }
   if (state.radio) extendRadio();
   prefetchNext();
 });
@@ -669,7 +674,7 @@ for (const [id, mode] of [["#results", "results"], ["#queue", "queue"], ["#favs"
 }
 
 // Barra "Vaciar cola" (solo en la pestaña Cola y si hay canciones)
-var currentTab = "results"; // var: se usa desde renderAll antes de esta línea
+var currentTab = "home"; // var: se usa desde renderAll antes de esta línea
 function updateQueueBar() {
   $("#queue-bar").classList.toggle("hidden", currentTab !== "queue" || !state.queue.length);
 }
@@ -704,7 +709,8 @@ for (const [id, mode] of [["#results", "results"], ["#queue", "queue"], ["#favs"
 // Pestañas
 document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => {
   document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("active", x === b));
-  for (const id of ["results", "queue", "favs", "lists"]) $("#" + id).classList.toggle("hidden", id !== b.dataset.tab);
+  for (const id of ["home", "results", "queue", "favs", "lists"]) $("#" + id).classList.toggle("hidden", id !== b.dataset.tab);
+  if (b.dataset.tab === "home") { renderHome(); loadHome(); }
   currentTab = b.dataset.tab; updateQueueBar(); renderArtistCard(); renderYt();
   // Al mirar la cola o los favoritos, se preparan sus canciones
   if (b.dataset.tab === "queue") prefetchMany(state.queue.slice(Math.max(0, state.index), state.index + 6).map((t) => t.id));
@@ -799,11 +805,12 @@ async function runSearch(q, { typing = false } = {}) {
   q = q.trim(); if (!q) return;
   // ¿Han pegado un enlace de YouTube? Se abre esa canción directamente
   // ¿Un enlace de lista de Musicola? Se abre la lista
-  if (/#list=[zj][\w-]+/.test(q)) { if (!typing) { $("#q").value = ""; $("#q").blur(); openSharedPlaylistCode(q); } return; }
+  if (MUSICOLA_LIST_RE.test(q)) { if (!typing) { $("#q").value = ""; $("#q").blur(); openSharedPlaylistCode(q); } return; }
   const linkId = youtubeId(q);
   const listId = ytListId(q);
   if (listId && !linkId) { if (!typing) { $("#q").value = ""; $("#q").blur(); openYtList({ id: listId }); } return; }
   if (linkId) { if (!typing) { $("#q").value = ""; openShared(linkId, true); } return; }
+  if (!typing) { hideSuggest(); rememberSearch(q); }
   if (state.mode === "playlists") return searchYtLists(q, { typing });
   if (yt.open) { yt.open = null; state.results = []; }
   const seq = ++searchSeq; // si llega una búsqueda más nueva, esta se descarta
@@ -984,7 +991,7 @@ if (current()) {
   }
 }
 renderAll();
-setStatus(state.queue.length ? "" : "Busca algo para empezar");
+setStatus("");
 // Lista compartida (#list=…): se abre al cargar (se define al final del archivo)
 setTimeout(() => openSharedPlaylistFromHash(), 0);
 
@@ -1180,7 +1187,8 @@ async function decodePlaylist(code) {
 async function sharePlaylist(pl) {
   if (!pl) return;
   if (!pl.tracks.length) return toast("La lista está vacía");
-  const url = `${location.origin}/#list=${await encodePlaylist(pl)}`;
+  // ?list= (no #list=): así WhatsApp, Telegram… ven la lista y muestran portada y nombre
+  const url = `${location.origin}/?list=${await encodePlaylist(pl)}`;
   const text = `Lista «${pl.name}» · ${nCanciones(pl.tracks.length)}`;
   return shareLink({ title: pl.name, text, url, label: "Compartir lista" });
 }
@@ -1191,6 +1199,11 @@ const IS_STANDALONE = navigator.standalone === true || matchMedia("(display-mode
 const IOS_BROWSER = /iPhone|iPad|iPod/.test(navigator.userAgent) && !IS_STANDALONE;
 
 async function openSharedPlaylistFromHash() {
+  const fromQuery = new URLSearchParams(location.search).get("list");
+  if (fromQuery && /^[zj][\w-]+$/.test(fromQuery)) {
+    history.replaceState(null, "", location.pathname);
+    return openSharedPlaylistCode("#list=" + fromQuery);
+  }
   const m = location.hash.match(/^#list=([zj][\w-]+)$/);
   if (!m) return;
   history.replaceState(null, "", location.pathname + location.search);
@@ -1198,7 +1211,7 @@ async function openSharedPlaylistFromHash() {
 }
 
 async function openSharedPlaylistCode(text) {
-  const m = String(text).match(/#list=([zj][\w-]+)/);
+  const m = String(text).match(/[#?&]list=([zj][\w-]{20,})/);
   if (!m) return toast("Ese enlace no es de una lista de Musicola");
   let shared;
   try { shared = await decodePlaylist(m[1]); } catch { return toast("El enlace de la lista no es válido"); }
@@ -1219,7 +1232,7 @@ async function openSharedPlaylistCode(text) {
       <button class="text-btn accent" data-sh="save">Guardar lista</button>
     </div>`);
   prefetchMany(shared.tracks.slice(0, 3).map((t) => t.id));
-  const link = `${location.origin}/#list=${m[1]}`;
+  const link = `${location.origin}/?list=${m[1]}`;
   $("#sheet-body").onclick = async (e) => {
     const c = e.target.closest("[data-copylink]");
     if (c) {
@@ -1244,7 +1257,7 @@ addEventListener("hashchange", openSharedPlaylistFromHash);
 async function pastePlaylist() {
   let text = "";
   try { text = await navigator.clipboard.readText(); } catch {}
-  if (/#list=[zj][\w-]+/.test(text)) return openSharedPlaylistCode(text);
+  if (MUSICOLA_LIST_RE.test(text)) return openSharedPlaylistCode(text);
   askName("Pegar lista", "", "Abrir", (v) => openSharedPlaylistCode(v));
   const input = $("#name-input");
   if (input) { input.removeAttribute("maxlength"); input.placeholder = "Pega aquí el enlace de la lista"; input.value = ""; }
@@ -1378,8 +1391,9 @@ async function loadYtList(p) {
   ytCache.set(p.id, list);
   return list;
 }
-async function openYtList(p, { play = false } = {}) {
-  if (currentTab !== "results") document.querySelector('.tabs button[data-tab="results"]').click();
+async function openYtList(p, { play = false, from = null } = {}) {
+  if (!play) yt.from = from;
+  if (!play && currentTab !== "results") document.querySelector('.tabs button[data-tab="results"]').click();
   p.loading = true; renderYt();
   if (!play) setStatus("Abriendo playlist…");
   try {
@@ -1407,7 +1421,9 @@ $("#ytlists").addEventListener("pointerdown", (e) => {
   if (p && !ytCache.has(p.id)) loadYtList(p).catch(() => {});
 }, { passive: true });
 $("#ytpl-back").onclick = () => {
-  yt.open = null; state.results = []; renderAll();
+  const fromHome = yt.from === "home";
+  yt.open = null; yt.from = null; state.results = []; renderAll();
+  if (fromHome) return document.querySelector('.tabs button[data-tab="home"]').click();
   if (state.mode !== "playlists") setStatus("");
 };
 $("#ytpl-play").onclick = () => playPlaylist(yt.open);
@@ -1462,3 +1478,215 @@ $("#ytpl-save").onclick = () => {
     try { rec.start(); } catch { rec = null; stop(); toast("No se pudo usar el micrófono"); }
   };
 })();
+
+// ---------- Inicio ----------
+// Lo primero que se ve: seguir escuchando, mixes de tus artistas, radio de tus favoritas,
+// éxitos y novedades de YouTube Music y tus listas.
+var MUSICOLA_LIST_RE = /[#?&]list=[zj][\w-]{20,}/;
+function mainArtist(ch) {
+  let s = String(ch || "").replace(/\s*-\s*Topic$/i, "").replace(/VEVO$/i, "").replace(/\s+(Official|Oficial)$/i, "").trim();
+  s = s.split(/\s*(?:,|&|\sfeat\.?\s|\sft\.?\s|\sx\s)\s*/i)[0].trim();
+  return s.length >= 2 ? s : "";
+}
+function noteListen(t) {
+  const { fromRadio, ...clean } = t;
+  state.history = [clean, ...state.history.filter((x) => x.id !== t.id)].slice(0, 100);
+  const name = mainArtist(t.channel);
+  if (name) {
+    const k = name.toLowerCase();
+    const a = state.artistStats[k] || { name, n: 0 };
+    state.artistStats[k] = { ...a, name, n: a.n + 1, last: Date.now(), thumb: t.thumb };
+    const keys = Object.keys(state.artistStats);
+    if (keys.length > 300) { // se olvidan los menos escuchados
+      keys.sort((x, y) => state.artistStats[x].n - state.artistStats[y].n).slice(0, keys.length - 300).forEach((x) => delete state.artistStats[x]);
+    }
+  }
+  if (currentTab === "home") renderHome();
+}
+function topArtists(n = 8) {
+  const score = {};
+  const now = Date.now();
+  for (const [k, a] of Object.entries(state.artistStats)) {
+    const days = (now - (a.last || 0)) / 864e5;
+    score[k] = { name: a.name, thumb: a.thumb, v: a.n * Math.pow(0.5, days / 30) }; // pesa más lo reciente
+  }
+  for (const f of state.favs) {
+    const name = mainArtist(f.channel); if (!name) continue;
+    const k = name.toLowerCase();
+    score[k] = score[k] || { name, thumb: f.thumb, v: 0 };
+    score[k].v += 2;
+  }
+  return Object.values(score).filter((a) => a.v > 0).sort((a, b) => b.v - a.v).slice(0, n);
+}
+const artistInfo = load("artistInfo", {}); // nombre → {id, artist, thumb} (o {none:1})
+async function infoFor(name) {
+  const k = name.toLowerCase();
+  if (artistInfo[k]) return artistInfo[k].none ? null : artistInfo[k];
+  const a = await findArtist(name);
+  artistInfo[k] = a ? { id: a.id, artist: a.artist, thumb: a.thumb } : { none: 1, at: Date.now() };
+  save("artistInfo", artistInfo);
+  return a;
+}
+let homeData = null, homeAt = 0, homeLoading = false;
+async function loadHome(force = false) {
+  if (homeLoading || (!force && homeData && Date.now() - homeAt < 3600e3)) return;
+  homeLoading = true;
+  try {
+    const r = await fetch(withToken("/api/home"));
+    if (r.ok) { homeData = await r.json(); homeAt = Date.now(); }
+  } catch {}
+  homeLoading = false;
+  if (currentTab === "home") renderHome();
+  // Fotos de tus artistas (una vez; se recuerdan)
+  const missing = topArtists(8).filter((a) => !artistInfo[a.name.toLowerCase()]);
+  if (missing.length) {
+    await Promise.all(missing.map((a) => infoFor(a.name).catch(() => null)));
+    if (currentTab === "home") renderHome();
+  }
+}
+function hcard({ cls = "", img = "", ico = "list", t, s = "", attrs = "" }) {
+  return `<button class="hcard ${cls}" ${attrs}><div class="cover">${img ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : icon(ico)}</div>
+    <div class="t">${esc(t)}</div>${s ? `<div class="s">${esc(s)}</div>` : ""}</button>`;
+}
+function renderHome() {
+  const el = $("#home"); if (!el) return;
+  let html = "";
+  const t = current();
+  if (t) {
+    html += `<div class="home-label">Seguir escuchando</div>
+      <div class="home-card" data-h="queue"><img src="${esc(t.thumb)}" alt="" referrerpolicy="no-referrer">
+        <div class="meta"><div class="title">${esc(t.title)}</div><div class="sub">${esc(t.channel)}${state.queue.length > 1 ? ` · ${state.index + 1} de ${state.queue.length} en la cola` : ""}</div></div>
+        <button class="go" data-h="toggle" title="${audio.paused ? "Reproducir" : "Pausar"}">${icon(audio.paused ? "play" : "pause")}</button></div>`;
+  }
+  if (state.favs.length) {
+    html += `<div class="home-card grad" data-h="favradio"><div class="ico">${icon("radio")}</div>
+      <div class="meta"><div class="title">Radio de tus favoritas</div><div class="sub">Canciones parecidas a las que te gustan</div></div>
+      <button class="go" data-h="favradio" title="Reproducir">${icon("play")}</button></div>`;
+  }
+  const seenArt = new Set();
+  const arts = topArtists(10).filter((a) => { // sin repetir el mismo artista con dos nombres
+    const info = artistInfo[a.name.toLowerCase()];
+    const k = (info && info.id) || a.name.toLowerCase();
+    if (seenArt.has(k)) return false;
+    seenArt.add(k); return true;
+  }).slice(0, 8);
+  if (arts.length) {
+    html += `<h3>Tus mixes</h3><div class="hrow">` + arts.map((a) => {
+      const info = artistInfo[a.name.toLowerCase()];
+      return hcard({ cls: "round", img: (info && info.thumb) || a.thumb, ico: "radio", t: `Mix de ${info && info.artist || a.name}`, s: "Sus canciones",
+        attrs: `data-h="mix" data-name="${esc(a.name)}"` });
+    }).join("") + `</div>`;
+  }
+  for (const [si, sh] of (homeData?.shelves || []).entries()) {
+    html += `<h3>${esc(sh.title || "Para ti")}</h3><div class="hrow">` + sh.items.map((p, i) =>
+      hcard({ img: p.thumb, t: p.title, s: p.sub, attrs: `data-h="yt" data-s="${si}" data-i="${i}"` })).join("") + `</div>`;
+  }
+  if (state.playlists.length) {
+    html += `<h3>Tus listas</h3><div class="hrow">` + state.playlists.map((p) =>
+      hcard({ img: p.tracks[0]?.thumb, t: p.name, s: nCanciones(p.tracks.length), attrs: `data-h="pl" data-id="${esc(p.id)}"` })).join("") + `</div>`;
+  }
+  if (!html) html = `<div class="home-empty">${homeLoading ? "Cargando…" : "Busca una canción o un artista para empezar 🎵<br>Lo que escuches irá llenando esta pantalla."}</div>`;
+  else if (!homeData && homeLoading) html += `<div class="home-empty">Cargando éxitos y novedades…</div>`;
+  el.innerHTML = html;
+}
+async function playMixFor(name) {
+  toast(`Preparando el mix de ${name}…`);
+  try {
+    const a = await infoFor(name);
+    if (!a) return toast(`No encuentro a ${name} en YouTube Music`);
+    const tracks = await mixTracks({ id: a.id, artist: a.artist });
+    if (!tracks.length) throw new Error("vacío");
+    state.radio = false; state.shuffle = false; shuffleNext = null;
+    state.queue = tracks.map((x) => ({ ...x }));
+    playIndex(0); persist(); renderAll();
+    toast(`Mix de ${a.artist}: ${tracks.length} canciones`);
+  } catch { toast(`No se pudo preparar el mix de ${name}`); }
+}
+$("#home").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-h]"); if (!b) return;
+  const h = b.dataset.h;
+  if (h === "toggle") { e.stopPropagation(); return togglePlay(); }
+  if (h === "queue") return document.querySelector('.tabs button[data-tab="queue"]').click();
+  if (h === "favradio") { e.stopPropagation(); const f = state.favs[Math.floor(Math.random() * state.favs.length)]; return startRadio({ ...f }); }
+  if (h === "mix") return playMixFor(b.dataset.name);
+  if (h === "yt") { const p = homeData.shelves[+b.dataset.s].items[+b.dataset.i]; return openYtList({ id: p.id, title: p.title, author: p.sub }, { from: "home" }); }
+  if (h === "pl") { openListId = b.dataset.id; renderAll(); return document.querySelector('.tabs button[data-tab="lists"]').click(); }
+});
+audio.addEventListener("play", () => { if (currentTab === "home") renderHome(); });
+audio.addEventListener("pause", () => { if (currentTab === "home") renderHome(); });
+$("#results").classList.add("hidden");
+window.homeReady = true;
+renderHome(); loadHome();
+
+// ---------- Sugerencias del buscador ----------
+// Al tocar el buscador: tus búsquedas recientes. Al escribir: sugerencias de YouTube Music.
+function rememberSearch(q) {
+  q = q.trim(); if (q.length < 2 || MUSICOLA_LIST_RE.test(q) || /^https?:/i.test(q)) return;
+  state.searches = [q, ...state.searches.filter((x) => x.toLowerCase() !== q.toLowerCase())].slice(0, 15);
+  persist();
+}
+let suggestSeq = 0, suggestTimer = null, suggestItems = [], suggestSel = -1;
+const suggestCache = new Map();
+function hideSuggest() { $("#suggest").classList.add("hidden"); suggestSel = -1; }
+function renderSuggest(q, remote) {
+  const el = $("#suggest");
+  const ql = q.trim().toLowerCase();
+  const recents = state.searches.filter((s) => !ql || s.toLowerCase().includes(ql)).slice(0, ql ? 3 : 8);
+  const rest = (remote || []).filter((s) => !recents.some((r) => r.toLowerCase() === s.toLowerCase())).slice(0, 8 - recents.length);
+  suggestItems = [...recents.map((t) => ({ t, recent: true })), ...rest.map((t) => ({ t }))];
+  if (!suggestItems.length || document.activeElement !== $("#q")) return hideSuggest();
+  const bold = (t) => { const i = ql ? t.toLowerCase().indexOf(ql) : -1; return i < 0 ? esc(t) : esc(t.slice(0, i)) + "<b>" + esc(t.slice(i, i + ql.length)) + "</b>" + esc(t.slice(i + ql.length)); };
+  const CLOCK = '<svg viewBox="0 0 24 24"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>';
+  const LENS = '<svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>';
+  el.innerHTML = (!ql ? `<li class="sg-head">Búsquedas recientes</li>` : "") + suggestItems.map((s, i) => `
+    <li data-i="${i}" class="${i === suggestSel ? "sel" : ""}" role="option">${s.recent ? CLOCK : LENS}<span class="txt">${bold(s.t)}</span>
+      ${s.recent ? `<button class="del" data-del="${i}" title="Quitar de recientes">${icon("close")}</button>` : ""}</li>`).join("");
+  el.classList.remove("hidden");
+}
+function updateSuggest() {
+  const q = $("#q").value;
+  const ql = q.trim().toLowerCase();
+  clearTimeout(suggestTimer);
+  if (!ql || youtubeId(q) || MUSICOLA_LIST_RE.test(q) || /^https?:/i.test(q)) return renderSuggest(ql ? "" : q, []);
+  if (suggestCache.has(ql)) return renderSuggest(q, suggestCache.get(ql));
+  renderSuggest(q, []);
+  const seq = ++suggestSeq;
+  suggestTimer = setTimeout(async () => {
+    try {
+      const r = await fetch(withToken(`/api/suggest?q=${encodeURIComponent(q.trim())}`));
+      const list = r.ok ? await r.json() : [];
+      suggestCache.set(ql, list);
+      if (seq === suggestSeq && $("#q").value.trim().toLowerCase() === ql) renderSuggest($("#q").value, list);
+    } catch {}
+  }, 150);
+}
+function chooseSuggest(t) {
+  $("#q").value = t; hideSuggest(); clearTimeout(typingTimer);
+  if (currentTab !== "results") document.querySelector('.tabs button[data-tab="results"]').click();
+  runSearch(t);
+}
+$("#q").addEventListener("focus", updateSuggest);
+$("#q").addEventListener("input", updateSuggest);
+$("#q").addEventListener("blur", () => setTimeout(hideSuggest, 120));
+$("#q").addEventListener("keydown", (e) => {
+  if ($("#suggest").classList.contains("hidden")) return;
+  if (e.key === "Escape") return hideSuggest();
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    suggestSel = e.key === "ArrowDown" ? Math.min(suggestSel + 1, suggestItems.length - 1) : Math.max(suggestSel - 1, -1);
+    renderSuggest($("#q").value, suggestItems.filter((s) => !s.recent).map((s) => s.t));
+  }
+  if (e.key === "Enter" && suggestSel >= 0 && suggestItems[suggestSel]) { e.preventDefault(); chooseSuggest(suggestItems[suggestSel].t); }
+});
+// pointerdown (no click): se elige antes de que el buscador pierda el foco
+$("#suggest").addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  const del = e.target.closest("[data-del]");
+  if (del) {
+    const s = suggestItems[+del.dataset.del];
+    state.searches = state.searches.filter((x) => x !== s.t); persist();
+    return renderSuggest($("#q").value, suggestItems.filter((x) => !x.recent).map((x) => x.t));
+  }
+  const li = e.target.closest("li[data-i]"); if (!li) return;
+  chooseSuggest(suggestItems[+li.dataset.i].t);
+});
