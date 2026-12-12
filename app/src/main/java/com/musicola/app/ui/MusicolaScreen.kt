@@ -3,6 +3,16 @@ package com.musicola.app.ui
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Badge
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBar
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.material.icons.filled.History
 import androidx.compose.foundation.lazy.items
@@ -146,15 +156,12 @@ fun MusicolaScreen(vm: PlayerViewModel) {
                 }
             }
 
+            val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
             Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
-                SearchBar(vm) { tab = 1 }
-                ScrollableTabRow(selectedTabIndex = tab, containerColor = Bg, contentColor = Accent, edgePadding = 4.dp) {
-                    listOf("Inicio", "Resultados", "Cola (${vm.queue.size})", "Favoritos (${vm.favs.size})", "Listas (${vm.playlists.size})")
-                        .forEachIndexed { i, label ->
-                            Tab(selected = tab == i, onClick = { tab = i; vm.prefetchTab(i - 1) },
-                                text = { Text(label, fontSize = 13.sp, maxLines = 1) })
-                        }
-                }
+                // El buscador solo se ve en «Buscar»; en las demás, el nombre de la app
+                if (tab == 1) SearchBar(vm) { tab = 1 }
+                else Text("Musicola", color = Accent, fontWeight = FontWeight.Bold, fontSize = 22.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
                 Box(Modifier.weight(1f)) {
                     when (tab) {
                         0 -> HomeTab(vm, goTo = { tab = it }, openList = { openListRequest = it; tab = 4 })
@@ -172,7 +179,9 @@ fun MusicolaScreen(vm: PlayerViewModel) {
                         )
                     }
                 }
-                if (vm.current != null) PlayerBar(vm, onAddToList)
+                if (vm.current != null) PlayerBar(vm, onAddToList, edge = imeOpen)
+                // Barra de menú (como Spotify); se esconde mientras se escribe
+                if (!imeOpen) BottomMenu(tab, vm) { i -> tab = i; vm.prefetchTab(i - 1) }
             }
             addTarget?.let { t -> AddToPlaylistDialog(vm, t) { addTarget = null } }
             vm.sharedPlaylist?.let { pl -> SharedPlaylistDialog(vm, pl) { tab = 4 } }
@@ -284,6 +293,35 @@ private fun ResultsList(vm: PlayerViewModel, onAddToList: (Track) -> Unit) {
                 FavAction(vm, t)
                 TrackMenu(vm, t, onAddToList)
             }
+        }
+    }
+}
+
+/** Barra de menú de abajo: Inicio, Buscar, Cola, Favoritos y Listas. */
+@Composable
+private fun BottomMenu(tab: Int, vm: PlayerViewModel, onSelect: (Int) -> Unit) {
+    val items = listOf(
+        Triple("Inicio", Icons.Default.Home, null),
+        Triple("Buscar", Icons.Default.Search, null),
+        Triple("Cola", Icons.Default.QueueMusic, vm.queue.size.takeIf { it > 0 }),
+        Triple("Favoritos", Icons.Default.Favorite, null),
+        Triple("Listas", Icons.Default.LibraryMusic, vm.playlists.size.takeIf { it > 0 }),
+    )
+    NavigationBar(containerColor = Panel, tonalElevation = 0.dp) {
+        items.forEachIndexed { i, (label, icon, count) ->
+            NavigationBarItem(
+                selected = tab == i,
+                onClick = { onSelect(i) },
+                icon = {
+                    if (count != null) BadgedBox(badge = { Badge(containerColor = Accent, contentColor = Color.Black) { Text("$count") } }) { Icon(icon, label) }
+                    else Icon(icon, label)
+                },
+                label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = Accent, selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                    indicatorColor = Accent.copy(alpha = 0.15f), unselectedIconColor = Muted, unselectedTextColor = Muted,
+                ),
+            )
         }
     }
 }
@@ -603,14 +641,15 @@ private fun Hint(text: String) {
 }
 
 @Composable
-private fun PlayerBar(vm: PlayerViewModel, onAddToList: (Track) -> Unit) {
+private fun PlayerBar(vm: PlayerViewModel, onAddToList: (Track) -> Unit, edge: Boolean = false) {
     val t = vm.current ?: return
     val context = LocalContext.current
     var dragging by remember { mutableStateOf(false) }
     var dragValue by remember { mutableFloatStateOf(0f) }
 
     Column(
-        Modifier.fillMaxWidth().background(Panel).navigationBarsPadding()
+        // Con la barra de menú debajo, el margen del sistema lo pone la barra
+        Modifier.fillMaxWidth().background(Panel).then(if (edge) Modifier.navigationBarsPadding() else Modifier)
             .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
