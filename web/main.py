@@ -1365,6 +1365,13 @@ async def suggest(q: str = Query(..., min_length=1, max_length=100)):
     return res
 
 
+@app.get("/diag/vista")
+async def diag_vista(request: Request, list_: str = Query("", alias="list")):
+    d = _decode_shared_list(list_) if list_ else None
+    return {"recibido": list_[:40], "largo": len(list_), "query": str(request.url.query)[:80],
+            "valido": bool(re.match(r"^[zj][\w-]{10,}$", list_)), "lista": d and {"name": d["name"], "n": len(d["tracks"])}}
+
+
 @app.get("/diag/inicio")
 async def diag_inicio():
     _home_cache.clear()
