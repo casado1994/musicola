@@ -163,6 +163,8 @@ fun MusicolaScreen(vm: PlayerViewModel) {
             }
             addTarget?.let { t -> AddToPlaylistDialog(vm, t) { addTarget = null } }
             vm.sharedPlaylist?.let { pl -> SharedPlaylistDialog(vm, pl) { tab = 3 } }
+            // Al abrir una playlist de YouTube (también desde un enlace compartido) se va a Resultados
+            LaunchedEffect(vm.ytOpen) { if (vm.ytOpen != null) tab = 0 }
         }
     }
 }
@@ -194,14 +196,17 @@ private fun SearchBar(vm: PlayerViewModel, onSearch: () -> Unit) {
             ),
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
-            FilterChip(selected = vm.onlySongs, onClick = { vm.chooseOnlySongs(true) }, label = { Text("Canciones") })
-            FilterChip(selected = !vm.onlySongs, onClick = { vm.chooseOnlySongs(false) }, label = { Text("Vídeos") })
+            FilterChip(selected = vm.onlySongs && !vm.searchPlaylists, onClick = { vm.chooseOnlySongs(true) }, label = { Text("Canciones") })
+            FilterChip(selected = !vm.onlySongs && !vm.searchPlaylists, onClick = { vm.chooseOnlySongs(false) }, label = { Text("Vídeos") })
+            FilterChip(selected = vm.searchPlaylists, onClick = { vm.choosePlaylists() }, label = { Text("Playlists") })
         }
     }
 }
 
 @Composable
 private fun ResultsList(vm: PlayerViewModel, onAddToList: (Track) -> Unit) {
+    vm.ytOpen?.let { YtPlaylistDetail(vm, it, onAddToList); return }
+    if (vm.searchPlaylists) { YtListsResults(vm); return }
     if (vm.loading) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
         return
@@ -216,6 +221,77 @@ private fun ResultsList(vm: PlayerViewModel, onAddToList: (Track) -> Unit) {
             TrackRow(t, playing = vm.current?.id == t.id, onClick = { vm.playNow(t) }, onPress = { vm.prefetchOne(t) }) {
                 FavAction(vm, t)
                 TrackMenu(vm, t, onAddToList)
+            }
+        }
+    }
+}
+
+/** Resultados del modo «Playlists»: listas de YouTube. */
+@Composable
+private fun YtListsResults(vm: PlayerViewModel) {
+    if (vm.loading) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
+        return
+    }
+    if (vm.ytLists.isEmpty()) {
+        Hint("Busca playlists de YouTube por nombre, artista o estilo 🎶")
+        return
+    }
+    LazyColumn(contentPadding = PaddingValues(8.dp)) {
+        itemsIndexed(vm.ytLists, key = { _, l -> "y${l.id}" }) { _, l ->
+            val interaction = remember { MutableInteractionSource() }
+            LaunchedEffect(interaction) {
+                interaction.interactions.collect { if (it is PressInteraction.Press) vm.preloadYtList(l) }
+            }
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                    .clickable(interactionSource = interaction, indication = LocalIndication.current) { vm.openYtList(l) }
+                    .padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(width = 72.dp, height = 48.dp).clip(RoundedCornerShape(6.dp)).background(Panel), contentAlignment = Alignment.Center) {
+                    if (l.thumb.isNotBlank()) AsyncImage(model = l.thumb, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                    else Icon(Icons.Default.QueueMusic, null, tint = Muted)
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(l.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(listOfNotNull(l.author.takeIf { it.isNotBlank() }, l.count?.let { "$it vídeos" }).joinToString(" · "),
+                        color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (vm.ytLoading == l.id) CircularProgressIndicator(color = Accent, strokeWidth = 2.dp, modifier = Modifier.size(22.dp).padding(2.dp))
+                else SmallAction(Icons.Default.PlayArrow, "Reproducir") { vm.openYtList(l, play = true) }
+            }
+        }
+    }
+}
+
+/** Una playlist de YouTube abierta: sus canciones, con Reproducir, Aleatorio y Guardar. */
+@Composable
+private fun YtPlaylistDetail(vm: PlayerViewModel, l: com.musicola.app.data.DirectYouTube.YtPlaylist, onAddToList: (Track) -> Unit) {
+    var saving by remember { mutableStateOf(false) }
+    BackHandler { vm.closeYtList() }
+    if (saving) NameDialog("Guardar en mis listas", l.title.ifBlank { "Playlist de YouTube" }.take(80), "Guardar", { saving = false }) {
+        vm.saveYtList(it); saving = false
+    }
+    Column {
+        Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { vm.closeYtList() }) { Icon(Icons.Default.ArrowBack, "Volver") }
+            Column(Modifier.weight(1f)) {
+                Text(l.title.ifBlank { "Playlist de YouTube" }, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(listOfNotNull(l.author.takeIf { it.isNotBlank() }, "${l.tracks.size} canciones").joinToString(" · "),
+                    color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            SmallAction(Icons.Default.Shuffle, "Aleatorio") { vm.playYtList(shuffled = true) }
+            SmallAction(Icons.Default.PlayArrow, "Reproducir todo") { vm.playYtList() }
+            SmallAction(Icons.Default.PlaylistAdd, "Guardar en mis listas") { saving = true }
+        }
+        LazyColumn(contentPadding = PaddingValues(horizontal = 8.dp)) {
+            itemsIndexed(l.tracks, key = { i, t -> "yt$i${t.id}" }) { i, t ->
+                TrackRow(t, playing = vm.current?.id == t.id, onClick = { vm.playYtList(i) }, onPress = { vm.prefetchOne(t) }) {
+                    FavAction(vm, t)
+                    TrackMenu(vm, t, onAddToList)
+                }
             }
         }
     }

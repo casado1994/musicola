@@ -230,4 +230,144 @@ object DirectYouTube {
         if (tracks.size < 10) tracks = dedupe(tracks + byArtist(runCatching { searchSongs(a.name) }.getOrDefault(emptyList()), a.name))
         return byArtist(dedupe(tracks), a.name)
     }
+
+    // ---------- Playlists de YouTube ----------
+    // Igual que la web (/api/playlists y /api/playlist/{id}).
+    data class YtList(val id: String, val title: String, val author: String, val count: Int?, val thumb: String)
+    data class YtPlaylist(val id: String, val title: String, val author: String, val tracks: List<Track>)
+
+    private val PL_RE = Regex("^[A-Za-z0-9_-]{10,64}$")
+
+    private fun thumbOf(sources: JSONArray?): String {
+        if (sources == null) return ""
+        var best = ""; var w = -1
+        for (i in 0 until sources.length()) {
+            val o = sources.optJSONObject(i) ?: continue
+            val u = o.optString("url"); val ww = o.optInt("width", 0)
+            if (u.isNotBlank() && ww > w) { best = u; w = ww }
+        }
+        return if (best.startsWith("//")) "https:$best" else best
+    }
+
+    private fun countOf(s: String?): Int? =
+        Regex("(\\d[\\d.,\\s]*)").find(s.orEmpty())?.value?.filter { it.isDigit() }?.toIntOrNull()
+
+    private fun lockupMeta(lv: JSONObject): Pair<String, List<String>> {
+        val meta = lv.optJSONObject("metadata")?.optJSONObject("lockupMetadataViewModel") ?: JSONObject()
+        val rows = meta.optJSONObject("metadata")?.optJSONObject("contentMetadataViewModel")?.optJSONArray("metadataRows")
+        val parts = mutableListOf<String>()
+        if (rows != null) for (i in 0 until rows.length()) {
+            val ps = rows.optJSONObject(i)?.optJSONArray("metadataParts") ?: continue
+            for (k in 0 until ps.length()) text(ps.optJSONObject(k)?.opt("text")).takeIf { it.isNotBlank() }?.let { parts += it }
+        }
+        return text(meta.opt("title")) to parts
+    }
+
+    private fun badgesOf(x: Any?): List<String> {
+        val out = mutableListOf<String>()
+        walk(x) { o -> o.optJSONObject("thumbnailBadgeViewModel")?.optString("text")?.takeIf { it.isNotBlank() }?.let { out += it } }
+        return out
+    }
+
+    @Throws(IOException::class)
+    fun searchPlaylists(q: String): List<YtList> {
+        val j = innertube("www.youtube.com", "search", WEB, JSONObject().put("query", q).put("params", "EgIQAw=="))
+        val out = mutableListOf<YtList>()
+        walk(j) { o ->
+            val lv = o.optJSONObject("lockupViewModel")
+            if (lv != null) {
+                val type = lv.optString("contentType")
+                val id = lv.optString("contentId")
+                if (id.isBlank() || !type.contains("PLAYLIST") || type.contains("PODCAST")) return@walk
+                val (title, parts) = lockupMeta(lv)
+                var srcs: JSONArray? = null
+                walk(lv.opt("contentImage")) { x -> if (srcs == null) x.optJSONObject("image")?.optJSONArray("sources")?.let { srcs = it } }
+                out += YtList(id, title.ifBlank { "Lista" }, parts.firstOrNull().orEmpty(),
+                    badgesOf(lv.opt("contentImage")).firstNotNullOfOrNull { countOf(it) }, thumbOf(srcs))
+                return@walk
+            }
+            val pr = o.optJSONObject("playlistRenderer") ?: return@walk
+            val id = pr.optString("playlistId")
+            if (id.isBlank()) return@walk
+            val thumbs = JSONArray()
+            pr.optJSONArray("thumbnails")?.let { a ->
+                for (i in 0 until a.length()) a.optJSONObject(i)?.optJSONArray("thumbnails")?.let { t -> for (k in 0 until t.length()) thumbs.put(t.get(k)) }
+            }
+            out += YtList(id, text(pr.opt("title")).ifBlank { "Lista" },
+                text(pr.opt("shortBylineText") ?: pr.opt("longBylineText")),
+                countOf(pr.optString("videoCount").ifBlank { text(pr.opt("videoCountText")) }), thumbOf(thumbs))
+        }
+        return out.filter { PL_RE.matches(it.id) }.distinctBy { it.id }
+    }
+
+    private fun plVideos(j: JSONObject): Pair<List<Track>, String?> {
+        val tracks = mutableListOf<Track>()
+        val tokens = mutableListOf<String>()
+        walk(j) { o ->
+            o.optJSONObject("playlistVideoRenderer")?.let { v ->
+                val id = v.optString("videoId")
+                if (id.isNotBlank() && v.optBoolean("isPlayable", true)) {
+                    val secs = v.optString("lengthSeconds").toLongOrNull() ?: seconds(text(v.opt("lengthText")))
+                    tracks += track(id, text(v.opt("title")), text(v.opt("shortBylineText")), secs)
+                }
+                return@walk
+            }
+            o.optJSONObject("lockupViewModel")?.let { lv ->
+                val id = lv.optString("contentId")
+                if (id.isNotBlank() && lv.optString("contentType").endsWith("VIDEO")) {
+                    val (title, parts) = lockupMeta(lv)
+                    val dur = badgesOf(lv.opt("contentImage")).map { seconds(it.trim()) }.firstOrNull { it > 0 } ?: 0L
+                    tracks += track(id, title, parts.firstOrNull().orEmpty(), dur)
+                }
+                return@walk
+            }
+            o.optJSONObject("continuationItemRenderer")?.let { c ->
+                walk(c) { x -> x.optJSONObject("continuationCommand")?.optString("token")?.takeIf { it.isNotBlank() }?.let { tokens += it } }
+            }
+        }
+        return tracks to tokens.lastOrNull()
+    }
+
+    private fun plHeader(j: JSONObject): Pair<String, String> {
+        var title = j.optJSONObject("metadata")?.optJSONObject("playlistMetadataRenderer")?.optString("title").orEmpty()
+        var author = ""
+        val header = j.opt("header")
+        walk(header) { o ->
+            o.optJSONObject("playlistHeaderRenderer")?.let {
+                if (title.isBlank()) title = text(it.opt("title"))
+                if (author.isBlank()) author = text(it.opt("ownerText"))
+            }
+            o.optJSONObject("avatarStackViewModel")?.let { if (author.isBlank()) author = text(it.opt("text")) }
+        }
+        author = author.removePrefix("de ").removePrefix("by ").removePrefix("De ").removePrefix("By ")
+        return title to author
+    }
+
+    /** Todas las canciones de una lista de YouTube (página y continuaciones), hasta [limit]. */
+    @Throws(IOException::class)
+    fun playlist(pid: String, limit: Int = 500): YtPlaylist {
+        var title = ""; var author = ""
+        val tracks = mutableListOf<Track>()
+        try {
+            val j = innertube("www.youtube.com", "browse", WEB, JSONObject().put("browseId", "VL$pid"))
+            plHeader(j).let { title = it.first; author = it.second }
+            var (page, token) = plVideos(j)
+            tracks += page
+            var pages = 0
+            while (token != null && tracks.size < limit && pages < 10) {
+                pages++
+                val (more, next) = plVideos(innertube("www.youtube.com", "browse", WEB, JSONObject().put("continuation", token)))
+                if (more.isEmpty()) break
+                tracks += more; token = next
+            }
+        } catch (e: IOException) {
+            android.util.Log.w("Musicola", "Lista $pid: ${e.message}")
+        }
+        if (tracks.isEmpty()) {
+            // Mixes y listas automáticas (RD…): la cola de «siguiente» de YouTube Music
+            tracks += panel(innertube("music.youtube.com", "next", MUSIC,
+                JSONObject().put("playlistId", pid).put("isAudioOnly", true)), "")
+        }
+        return YtPlaylist(pid, title, author, dedupe(tracks).take(limit))
+    }
 }

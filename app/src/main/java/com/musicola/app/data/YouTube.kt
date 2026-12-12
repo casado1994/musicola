@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.Image
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
+import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 import org.schabi.newpipe.extractor.stream.StreamInfo
@@ -53,6 +54,40 @@ object YouTube {
             StreamInfo.getInfo(service, "https://www.youtube.com/watch?v=$id").relatedItems
                 .filterIsInstance<StreamInfoItem>().mapNotNull { toTrack(it) }.filter { it.id != id }
         }.getOrDefault(emptyList()).take(max)
+    }
+
+    /** Playlists de YouTube que coinciden con la búsqueda (vía directa; NewPipe de reserva). */
+    suspend fun searchPlaylists(query: String): List<DirectYouTube.YtList> = withContext(Dispatchers.IO) {
+        val direct = runCatching { DirectYouTube.searchPlaylists(query) }
+            .onFailure { android.util.Log.w("Musicola", "Búsqueda de listas directa falló: ${it.message}") }.getOrNull()
+        if (!direct.isNullOrEmpty()) return@withContext direct
+        val info = SearchInfo.getInfo(service, service.searchQHFactory.fromQuery(query,
+            listOf(YoutubeSearchQueryHandlerFactory.PLAYLISTS), ""))
+        info.relatedItems.filterIsInstance<PlaylistInfoItem>().mapNotNull { p ->
+            val id = Regex("[?&]list=([A-Za-z0-9_-]+)").find(p.url)?.groupValues?.get(1) ?: return@mapNotNull null
+            DirectYouTube.YtList(id, p.name ?: "Lista", p.uploaderName ?: "",
+                p.streamCount.takeIf { it > 0 }?.toInt(), p.thumbnails?.maxByOrNull { it.width }?.url ?: "")
+        }
+    }
+
+    /** Todas las canciones de una playlist de YouTube (vía directa; NewPipe de reserva). */
+    suspend fun playlist(id: String, limit: Int = 500): DirectYouTube.YtPlaylist = withContext(Dispatchers.IO) {
+        val direct = runCatching { DirectYouTube.playlist(id, limit) }
+            .onFailure { android.util.Log.w("Musicola", "Lista directa falló: ${it.message}") }.getOrNull()
+        if (direct != null && direct.tracks.isNotEmpty()) return@withContext direct
+        val url = "https://www.youtube.com/playlist?list=$id"
+        val info = PlaylistInfo.getInfo(service, url)
+        val tracks = info.relatedItems.filterIsInstance<StreamInfoItem>().mapNotNull { toTrack(it) }.toMutableList()
+        var page = info.nextPage
+        var n = 0
+        while (page != null && tracks.size < limit && n < 10) {
+            n++
+            val more = runCatching { PlaylistInfo.getMoreItems(service, url, page) }.getOrNull() ?: break
+            tracks += more.items.mapNotNull { toTrack(it) }
+            page = if (more.hasNextPage()) more.nextPage else null
+        }
+        DirectYouTube.YtPlaylist(id, info.name ?: direct?.title.orEmpty(), info.uploaderName ?: "",
+            tracks.distinctBy { it.id }.take(limit))
     }
 
     private fun toTrack(item: StreamInfoItem): Track? {

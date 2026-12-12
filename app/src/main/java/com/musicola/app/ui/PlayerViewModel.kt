@@ -42,6 +42,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var results by mutableStateOf<List<Track>>(emptyList())
         private set
+    /** Modo «Playlists»: se buscan listas de YouTube en vez de canciones. */
+    var searchPlaylists by mutableStateOf(prefs.getBoolean("searchPlaylists", false))
+        private set
+    var ytLists by mutableStateOf<List<DirectYouTube.YtList>>(emptyList())
+        private set
+    var ytOpen by mutableStateOf<DirectYouTube.YtPlaylist?>(null)
+        private set
+    var ytLoading by mutableStateOf<String?>(null) // id de la lista que se está cargando
+        private set
     var loading by mutableStateOf(false)
         private set
     var message by mutableStateOf<String?>(null)
@@ -214,6 +223,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (!typing) { query = ""; openShared(q) }
             return
         }
+        ytListId(q)?.let { id -> // enlace de una playlist de YouTube
+            if (!typing) { query = ""; openYtList(DirectYouTube.YtList(id, "", "", null, "")) }
+            return
+        }
+        if (searchPlaylists) { searchYtLists(q, typing); return }
+        ytOpen = null
         if (!typing) typingJob?.cancel()
         searchJob?.cancel()
         if (!typing && !q.equals(artistQuery, ignoreCase = true)) artistCard = null
@@ -307,9 +322,92 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun chooseOnlySongs(value: Boolean) {
+        val same = onlySongs == value && !searchPlaylists
         onlySongs = value
-        prefs.edit().putBoolean("onlySongs", value).apply()
+        searchPlaylists = false
+        prefs.edit().putBoolean("onlySongs", value).putBoolean("searchPlaylists", false).apply()
+        if (same) return
+        ytOpen = null; ytLists = emptyList(); results = emptyList()
         if (query.isNotBlank()) search()
+    }
+
+    fun choosePlaylists() {
+        if (searchPlaylists) return
+        searchPlaylists = true
+        prefs.edit().putBoolean("searchPlaylists", true).apply()
+        ytOpen = null; results = emptyList(); artistCard = null
+        if (query.isNotBlank()) search()
+    }
+
+    // ---- Playlists de YouTube ----
+    private val ytCache = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<DirectYouTube.YtPlaylist>>()
+
+    private fun ytListId(text: String): String? {
+        if (Regex("[?&]v=[A-Za-z0-9_-]{11}").containsMatchIn(text) || text.contains("youtu.be/")) return null
+        return Regex("[?&]list=([A-Za-z0-9_-]{10,64})").find(text)?.groupValues?.get(1)
+    }
+
+    private fun searchYtLists(q: String, typing: Boolean) {
+        if (!typing) typingJob?.cancel()
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            message = null
+            artistCard = null
+            ytOpen = null
+            if (!typing) ytLists = emptyList()
+            loading = ytLists.isEmpty()
+            try {
+                ytLists = YouTube.searchPlaylists(q)
+                if (ytLists.isEmpty()) message = "No se encontraron playlists."
+            } catch (e: Exception) {
+                message = "Error al buscar: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    /** Empieza a cargar la lista (al tocarla, antes de levantar el dedo). */
+    fun preloadYtList(l: DirectYouTube.YtList): kotlinx.coroutines.Deferred<DirectYouTube.YtPlaylist> =
+        ytCache.getOrPut(l.id) {
+            viewModelScope.async(Dispatchers.IO) { YouTube.playlist(l.id) }
+        }
+
+    fun openYtList(l: DirectYouTube.YtList, play: Boolean = false) {
+        if (ytLoading == l.id) return
+        ytLoading = l.id
+        viewModelScope.launch {
+            try {
+                val p = try { preloadYtList(l).await() } catch (e: Exception) { ytCache.remove(l.id); throw e }
+                val list = p.copy(title = p.title.ifBlank { l.title }, author = p.author.ifBlank { l.author })
+                if (list.tracks.isEmpty()) { ytCache.remove(l.id); message = "La lista está vacía o es privada"; return@launch }
+                if (play) {
+                    playList(list.tracks, 0)
+                    message = "${list.title.ifBlank { "Playlist" }}: ${list.tracks.size} canciones"
+                } else {
+                    ytOpen = list
+                    tabJob?.cancel(); tabJob = prefetchList(list.tracks.take(8))
+                }
+            } catch (e: Exception) {
+                message = "No se pudo abrir la playlist: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                ytLoading = null
+            }
+        }
+    }
+
+    fun closeYtList() { ytOpen = null }
+
+    fun playYtList(start: Int = 0, shuffled: Boolean = false) {
+        val l = ytOpen ?: return
+        if (shuffled) playList(l.tracks.shuffled(), 0) else playList(l.tracks, start)
+    }
+
+    fun saveYtList(name: String) {
+        val l = ytOpen ?: return
+        val pl = Playlist(Playlist.newId(), name.trim().ifBlank { l.title.ifBlank { "Playlist de YouTube" } }, l.tracks)
+        savePlaylists(playlists + pl)
+        message = "Lista «${pl.name}» guardada"
     }
 
     // ---- Cola y reproducción ----
@@ -483,6 +581,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openShared(text: String) {
+        ytListId(text)?.let { id -> openYtList(DirectYouTube.YtList(id, "", "", null, "")); return }
         if (text.contains("#list=")) {
             val pl = PlaylistLink.decode(text)
             when {
