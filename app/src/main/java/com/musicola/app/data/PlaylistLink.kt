@@ -9,7 +9,7 @@ import java.util.zip.Inflater
 
 /**
  * Enlaces de listas compartidas, compatibles con la versión web:
- *   https://<web>/#list=z<base64url(deflate-raw(JSON))>
+ *   https://<web>/?list=z<base64url(deflate-raw(JSON))>  (los antiguos #list= también valen)
  * JSON: {"n": nombre, "t": [[videoId, título, artista, duración], …]}
  * La lista viaja dentro del enlace: no se guarda nada en ningún servidor.
  */
@@ -26,12 +26,18 @@ object PlaylistLink {
         val out = ByteArrayOutputStream(); val buf = ByteArray(4096)
         while (!d.finished()) out.write(buf, 0, d.deflate(buf))
         d.end()
-        return "$WEB/#list=z" + Base64.encodeToString(out.toByteArray(), B64)
+        // ?list= (no #list=): así WhatsApp, Telegram… muestran la portada y el nombre de la lista
+        return "$WEB/?list=z" + Base64.encodeToString(out.toByteArray(), B64)
     }
+
+    private val LINK = Regex("[#?&]list=([zj][\\w-]{20,})")
+
+    /** ¿Hay un enlace de lista de Musicola en el texto? (nuevo ?list= o antiguo #list=) */
+    fun isLink(text: String): Boolean = LINK.containsMatchIn(text)
 
     /** Busca un enlace de lista en un texto y lo decodifica (null si no hay o no es válido). */
     fun decode(text: String): Playlist? = runCatching {
-        val code = Regex("#list=([zj][\\w-]+)").find(text)?.groupValues?.get(1) ?: return null
+        val code = LINK.find(text)?.groupValues?.get(1) ?: return null
         var bytes = Base64.decode(code.substring(1), B64)
         if (code[0] == 'z') {
             val inf = Inflater(true).apply { setInput(bytes + 0.toByte()) } // byte extra: requisito de zlib con nowrap

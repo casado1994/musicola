@@ -58,6 +58,10 @@ class PlaybackService : MediaLibraryService() {
         const val PL_PREFIX = "pl:"
         const val MIX_PREFIX = "mix:" // «Mix de <artista>» en los resultados de búsqueda
         const val MAX_RECENT = 50
+        const val HOME = "home"
+        const val MIXES = "mixes"
+        const val YTPL_PREFIX = "ytpl:" // playlist de YouTube (éxitos, novedades…)
+        const val FAV_RADIO = "radio:favs" // «Radio de tus favoritas»
     }
 
     private var session: MediaLibrarySession? = null
@@ -288,6 +292,7 @@ class PlaybackService : MediaLibraryService() {
     private fun recents() = Track.listFromJson(prefs.getString("recents", null))
 
     private fun addRecent(t: Track) {
+        com.musicola.app.data.Discover.noteListen(prefs, t) // tus artistas más escuchados
         val list = listOf(t) + recents().filterNot { it.id == t.id }
         prefs.edit().putString("recents", Track.listToJson(list.take(MAX_RECENT))).apply()
     }
@@ -306,10 +311,81 @@ class PlaybackService : MediaLibraryService() {
         parent == RECENT -> recents()
         parent.startsWith(SEARCH_PREFIX) -> searchResults[parent.removePrefix(SEARCH_PREFIX)].orEmpty()
         parent.startsWith(PL_PREFIX) -> playlists().find { it.id == parent.removePrefix(PL_PREFIX) }?.tracks.orEmpty()
+        parent.startsWith(YTPL_PREFIX) -> ytTracks[parent.removePrefix(YTPL_PREFIX)].orEmpty()
         else -> emptyList()
     }
 
     private fun playlists() = Playlist.listFromJson(prefs.getString("playlists", null))
+
+    // ---- Inicio y Mixes de Android Auto ----
+    private val ytTracks = ConcurrentHashMap<String, List<Track>>()
+    private val ytTitles = ConcurrentHashMap<String, String>()
+    @Volatile private var homeShelves: List<DirectYouTube.HomeShelf> = emptyList()
+    @Volatile private var homeAt = 0L
+
+    private suspend fun homeShelves(): List<DirectYouTube.HomeShelf> {
+        if (homeShelves.isEmpty() || System.currentTimeMillis() - homeAt > 3_600_000) {
+            val got = withContext(Dispatchers.IO) { runCatching { DirectYouTube.musicHome() }.getOrDefault(emptyList()) }
+            if (got.isNotEmpty()) { homeShelves = got; homeAt = System.currentTimeMillis() }
+        }
+        return homeShelves
+    }
+
+    private fun simpleItem(id: String, title: String, sub: String?, thumb: String?, playable: Boolean, type: Int) = MediaItem.Builder()
+        .setMediaId(id)
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle(title)
+                .apply { if (sub != null) setArtist(sub) }
+                .apply { if (!thumb.isNullOrBlank()) setArtworkUri(Uri.parse(thumb)) }
+                .setIsBrowsable(!playable)
+                .setIsPlayable(playable)
+                .setMediaType(type)
+                .build()
+        )
+        .build()
+
+    private fun favRadioItem() = simpleItem(FAV_RADIO, "Radio de tus favoritas", "Canciones parecidas a las que te gustan",
+        null, true, MediaMetadata.MEDIA_TYPE_RADIO_STATION)
+
+    private fun ytFolder(l: DirectYouTube.YtList): MediaItem {
+        ytTitles[l.id] = l.title
+        return simpleItem(YTPL_PREFIX + l.id, l.title, l.author.ifBlank { null }, l.thumb, false, MediaMetadata.MEDIA_TYPE_PLAYLIST)
+    }
+
+    private fun mixByName(name: String, thumb: String?) = simpleItem(MIX_PREFIX + name, "Mix de $name", "Sus canciones",
+        thumb, true, MediaMetadata.MEDIA_TYPE_PLAYLIST)
+
+    private suspend fun homeChildren(): List<MediaItem> {
+        val out = mutableListOf<MediaItem>()
+        if (favs().isNotEmpty()) out += favRadioItem()
+        out += folder(RECENT, "Recientes")
+        homeShelves().forEach { sh -> sh.items.take(8).forEach { out += ytFolder(it) } }
+        return out
+    }
+
+    private fun mixesChildren(): List<MediaItem> =
+        com.musicola.app.data.Discover.topArtists(prefs, 12).map { a ->
+            // Se busca al artista por detrás: al pulsar, su mix ya está en camino
+            scope.launch { findArtist(a.name) }
+            mixByName(a.name, a.thumb)
+        }
+
+    private suspend fun ytChildren(id: String): List<Track> {
+        ytTracks[id]?.let { return it }
+        val list = withContext(Dispatchers.IO) { runCatching { YouTube.playlist(id).tracks }.getOrDefault(emptyList()) }
+        if (list.isNotEmpty()) ytTracks[id] = list
+        // Primeros segundos de audio de las 3 primeras: al tocar, suenan al momento
+        scope.launch(AudioCache.dispatcher) { list.take(3).forEach { runCatching { AudioCache.prefetchStart(it.id) } } }
+        return list
+    }
+
+    private suspend fun favRadioQueue(): List<MediaItem> {
+        val f = favs().randomOrNull() ?: return emptyList()
+        prefs.edit().putBoolean("radio", true).apply() // y la radio sigue sola al acabar
+        val more = runCatching { YouTube.radio(f.id) }.getOrDefault(emptyList()).filter { it.id != f.id }
+        return (listOf(f) + more).map { it.toMediaItem() }
+    }
 
     // Los elementos del catálogo usan IDs "carpeta|videoId" para saber de qué lista vienen
     private fun splitId(mediaId: String): Pair<String, String>? {
@@ -389,8 +465,20 @@ class PlaybackService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            // Android Auto enseña como pestañas como mucho 4 carpetas: Inicio, Mixes, Favoritos y Listas
+            // (Recientes va dentro de Inicio)
+            when {
+                parentId == HOME -> return scope.future {
+                    LibraryResult.ofItemList(paginate(homeChildren(), page, pageSize), params)
+                }
+                parentId.startsWith(YTPL_PREFIX) -> return scope.future {
+                    val list = ytChildren(parentId.removePrefix(YTPL_PREFIX))
+                    LibraryResult.ofItemList(paginate(list.map { browseItem(parentId, it) }, page, pageSize), params)
+                }
+            }
             val items = when (parentId) {
-                ROOT -> listOf(folder(FAVS, "Favoritos"), folder(LISTS, "Listas"), folder(RECENT, "Recientes"))
+                ROOT -> listOf(folder(HOME, "Inicio"), folder(MIXES, "Mixes"), folder(FAVS, "Favoritos"), folder(LISTS, "Listas"))
+                MIXES -> mixesChildren()
                 LISTS -> playlists().map { folder(PL_PREFIX + it.id, it.name) }
                 else -> listFor(parentId).map { browseItem(parentId, it) }
             }
@@ -407,8 +495,14 @@ class PlaybackService : MediaLibraryService() {
                 FAVS -> folder(FAVS, "Favoritos")
                 RECENT -> folder(RECENT, "Recientes")
                 LISTS -> folder(LISTS, "Listas")
+                HOME -> folder(HOME, "Inicio")
+                MIXES -> folder(MIXES, "Mixes")
+                FAV_RADIO -> favRadioItem()
                 else -> if (mediaId.startsWith(MIX_PREFIX))
                     artists[mediaId.removePrefix(MIX_PREFIX).lowercase()]?.let { mixItem(mediaId.removePrefix(MIX_PREFIX), it) }
+                        ?: mixByName(mediaId.removePrefix(MIX_PREFIX), null)
+                else if (mediaId.startsWith(YTPL_PREFIX) && '|' !in mediaId)
+                    simpleItem(mediaId, ytTitles[mediaId.removePrefix(YTPL_PREFIX)] ?: "Lista", null, null, false, MediaMetadata.MEDIA_TYPE_PLAYLIST)
                 else if (mediaId.startsWith(PL_PREFIX) && '|' !in mediaId)
                     playlists().find { it.id == mediaId.removePrefix(PL_PREFIX) }?.let { folder(mediaId, it.name) }
                 else splitId(mediaId)?.let { (parent, id) ->
@@ -467,6 +561,9 @@ class PlaybackService : MediaLibraryService() {
                     YouTube.search(query, onlySongs = true).map { it.toMediaItem() }.toMutableList()
                 }
             }
+            if (mediaItems.singleOrNull()?.mediaId == FAV_RADIO) {
+                return scope.future { favRadioQueue().toMutableList() }
+            }
             val mixId = mediaItems.singleOrNull()?.mediaId?.takeIf { it.startsWith(MIX_PREFIX) }
             if (mixId != null) {
                 return scope.future { artistMixQueue(mixId.removePrefix(MIX_PREFIX)).orEmpty().toMutableList() }
@@ -494,7 +591,15 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
 
-            // «Mix de <artista>» pulsado en los resultados de búsqueda
+            // «Radio de tus favoritas» (Inicio de Android Auto)
+            if (single?.mediaId == FAV_RADIO) {
+                return scope.future {
+                    val list = favRadioQueue()
+                    MediaItemsWithStartPosition(list, if (list.isEmpty()) C.INDEX_UNSET else 0, C.TIME_UNSET)
+                }
+            }
+
+            // «Mix de <artista>» pulsado en los resultados de búsqueda o en Mixes
             single?.mediaId?.takeIf { it.startsWith(MIX_PREFIX) }?.let { id ->
                 return scope.future {
                     val list = artistMixQueue(id.removePrefix(MIX_PREFIX)).orEmpty()

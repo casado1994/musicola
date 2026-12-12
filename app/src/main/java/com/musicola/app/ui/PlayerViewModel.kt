@@ -27,6 +27,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.musicola.app.data.DirectYouTube
+import com.musicola.app.data.Discover
 import kotlinx.coroutines.withTimeoutOrNull
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
@@ -208,6 +209,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     /** Búsqueda mientras escribes (como Spotify): se lanza al dejar de escribir 0,45 s. */
     fun onQueryChange(value: String) {
         query = value
+        updateSuggestions()
         typingJob?.cancel()
         if (value.trim().length < 3) return
         typingJob = viewModelScope.launch {
@@ -219,7 +221,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun search(typing: Boolean = false) {
         val q = query.trim()
         if (q.isEmpty()) return
-        if (q.contains("#list=")) { // enlace de lista pegado en el buscador
+        if (PlaylistLink.isLink(q)) { // enlace de lista pegado en el buscador
             if (!typing) { query = ""; openShared(q) }
             return
         }
@@ -227,6 +229,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (!typing) { query = ""; openYtList(DirectYouTube.YtList(id, "", "", null, "")) }
             return
         }
+        if (!typing) { Discover.rememberSearch(prefs, q); suggestions = emptyList() }
         if (searchPlaylists) { searchYtLists(q, typing); return }
         ytOpen = null
         if (!typing) typingJob?.cancel()
@@ -396,7 +399,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** ¿La lista abierta vino del Inicio? (al volver, se vuelve al Inicio) */
+    var ytFromHome = false
+        private set
+
     fun closeYtList() { ytOpen = null }
+
+    /** Al cerrar una lista abierta desde el Inicio, true una vez (para volver a la pestaña Inicio). */
+    fun consumeBackToHome(): Boolean = ytFromHome.also { ytFromHome = false }
+
+    fun openYtFromHome(l: DirectYouTube.YtList) { ytFromHome = true; openYtList(l) }
 
     fun playYtList(start: Int = 0, shuffled: Boolean = false) {
         val l = ytOpen ?: return
@@ -493,6 +505,114 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         message = "📻 Radio de «${track.title}»"
     }
 
+    // ---- Inicio ----
+    var homeShelves by mutableStateOf<List<DirectYouTube.HomeShelf>>(emptyList())
+        private set
+    var homeArtists by mutableStateOf<List<Discover.TopArtist>>(emptyList())
+        private set
+    var homeLoading by mutableStateOf(false)
+        private set
+    /** Foto y nombre de YouTube Music de cada artista (se recuerdan). */
+    var artistInfo by mutableStateOf<Map<String, DirectYouTube.Artist>>(loadArtistInfo())
+        private set
+    private var homeAt = 0L
+
+    private fun loadArtistInfo(): Map<String, DirectYouTube.Artist> = runCatching {
+        val o = org.json.JSONObject(prefs.getString("artistInfo", null) ?: "{}")
+        o.keys().asSequence().mapNotNull { k ->
+            o.optJSONObject(k)?.let { a -> k to DirectYouTube.Artist(a.optString("id"), a.optString("name"), a.optString("thumb")) }
+        }.toMap()
+    }.getOrDefault(emptyMap())
+
+    private fun saveArtistInfo() {
+        val o = org.json.JSONObject()
+        artistInfo.forEach { (k, a) -> o.put(k, org.json.JSONObject().put("id", a.id).put("name", a.name).put("thumb", a.thumb)) }
+        prefs.edit().putString("artistInfo", o.toString()).apply()
+    }
+
+    /** Al abrir el Inicio: tus artistas (al momento) y los éxitos (una vez por hora). */
+    fun refreshHome() {
+        homeArtists = Discover.topArtists(prefs, 10)
+            .distinctBy { artistInfo[it.name.lowercase()]?.id ?: it.name.lowercase() }.take(8)
+        viewModelScope.launch {
+            val missing = homeArtists.filter { it.name.lowercase() !in artistInfo && it.name.lowercase() !in noArtist }
+            if (missing.isNotEmpty()) {
+                val found = missing.map { a -> async(Dispatchers.IO) { a.name to runCatching { DirectYouTube.findArtist(a.name) }.getOrNull() } }.awaitAll()
+                val m = artistInfo.toMutableMap()
+                found.forEach { (name, a) -> if (a != null) m[name.lowercase()] = a else noArtist += name.lowercase() }
+                artistInfo = m; saveArtistInfo()
+                homeArtists = homeArtists.distinctBy { artistInfo[it.name.lowercase()]?.id ?: it.name.lowercase() }
+            }
+        }
+        if (homeLoading || (homeShelves.isNotEmpty() && System.currentTimeMillis() - homeAt < 3_600_000)) return
+        homeLoading = true
+        viewModelScope.launch {
+            val got = withContext(Dispatchers.IO) { runCatching { DirectYouTube.musicHome() }.getOrDefault(emptyList()) }
+            if (got.isNotEmpty()) { homeShelves = got; homeAt = System.currentTimeMillis() }
+            homeLoading = false
+        }
+    }
+    private val noArtist = mutableSetOf<String>()
+
+    /** «Mix de <artista>» desde el Inicio. */
+    fun playMixFor(name: String) {
+        message = "Preparando el mix de $name…"
+        viewModelScope.launch {
+            val a = artistInfo[name.lowercase()]
+                ?: withContext(Dispatchers.IO) { runCatching { DirectYouTube.findArtist(name) }.getOrNull() }
+            if (a == null) { message = "No encuentro a $name en YouTube Music"; return@launch }
+            val list = withContext(Dispatchers.IO) { runCatching { DirectYouTube.artistTracks(a) }.getOrDefault(emptyList()) }
+            if (list.isEmpty()) { message = "No se pudo preparar el mix de ${a.name}"; return@launch }
+            startMix(a, list)
+        }
+    }
+
+    /** «Radio de tus favoritas»: empieza por una favorita al azar y sigue con parecidas. */
+    fun favRadio() {
+        val f = favs.randomOrNull() ?: return
+        startRadio(f)
+        message = "📻 Radio de tus favoritas"
+    }
+
+    // ---- Sugerencias del buscador ----
+    /** Lo que se ve bajo el buscador: (texto, ¿es una búsqueda reciente?) */
+    var suggestions by mutableStateOf<List<Pair<String, Boolean>>>(emptyList())
+        private set
+    private var suggestJob: Job? = null
+    private val suggestCache = HashMap<String, List<String>>()
+
+    fun updateSuggestions() {
+        val q = query.trim().lowercase()
+        suggestJob?.cancel()
+        val recents = Discover.searches(prefs).filter { q.isEmpty() || it.lowercase().contains(q) }.take(if (q.isEmpty()) 8 else 3)
+        fun show(remote: List<String>) {
+            val rest = remote.filter { r -> recents.none { it.equals(r, ignoreCase = true) } }.take(8 - recents.size)
+            suggestions = recents.map { it to true } + rest.map { it to false }
+        }
+        if (q.isEmpty() || q.startsWith("http")) { show(emptyList()); return }
+        suggestCache[q]?.let { show(it); return }
+        show(emptyList())
+        suggestJob = viewModelScope.launch {
+            delay(150)
+            val list = withContext(Dispatchers.IO) { runCatching { DirectYouTube.suggest(q) }.getOrDefault(emptyList()) }
+            suggestCache[q] = list
+            if (query.trim().lowercase() == q) show(list)
+        }
+    }
+
+    fun clearSuggestions() { suggestJob?.cancel(); suggestions = emptyList() }
+
+    fun chooseSuggestion(text: String) {
+        query = text
+        suggestions = emptyList()
+        search()
+    }
+
+    fun forgetSearch(text: String) {
+        Discover.forgetSearch(prefs, text)
+        updateSuggestions()
+    }
+
     // ---- Listas de reproducción ----
     var playlists by mutableStateOf(Playlist.listFromJson(prefs.getString("playlists", null)))
         private set
@@ -581,8 +701,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openShared(text: String) {
-        ytListId(text)?.let { id -> openYtList(DirectYouTube.YtList(id, "", "", null, "")); return }
-        if (text.contains("#list=")) {
+        if (!PlaylistLink.isLink(text)) ytListId(text)?.let { id -> openYtList(DirectYouTube.YtList(id, "", "", null, "")); return }
+        if (PlaylistLink.isLink(text)) {
             val pl = PlaylistLink.decode(text)
             when {
                 pl == null -> message = "El enlace de la lista no es válido"

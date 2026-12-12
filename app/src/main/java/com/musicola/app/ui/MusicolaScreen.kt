@@ -3,6 +3,10 @@ package com.musicola.app.ui
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.material.icons.filled.History
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyRow
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -124,6 +128,8 @@ fun MusicolaScreen(vm: PlayerViewModel) {
     MaterialTheme(colorScheme = Scheme) {
         Surface(Modifier.fillMaxSize(), color = Bg) {
             var tab by rememberSaveable { mutableIntStateOf(0) }
+            // Lista de «Tus listas» que se ha tocado en el Inicio (se abre en la pestaña Listas)
+            var openListRequest by remember { mutableStateOf<String?>(null) }
             // Canción para la que se ha pedido "Añadir a una lista…"
             var addTarget by remember { mutableStateOf<Track?>(null) }
             val onAddToList: (Track) -> Unit = { addTarget = it }
@@ -141,20 +147,21 @@ fun MusicolaScreen(vm: PlayerViewModel) {
             }
 
             Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
-                SearchBar(vm) { tab = 0 }
+                SearchBar(vm) { tab = 1 }
                 ScrollableTabRow(selectedTabIndex = tab, containerColor = Bg, contentColor = Accent, edgePadding = 4.dp) {
-                    listOf("Resultados", "Cola (${vm.queue.size})", "Favoritos (${vm.favs.size})", "Listas (${vm.playlists.size})")
+                    listOf("Inicio", "Resultados", "Cola (${vm.queue.size})", "Favoritos (${vm.favs.size})", "Listas (${vm.playlists.size})")
                         .forEachIndexed { i, label ->
-                            Tab(selected = tab == i, onClick = { tab = i; vm.prefetchTab(i) },
+                            Tab(selected = tab == i, onClick = { tab = i; vm.prefetchTab(i - 1) },
                                 text = { Text(label, fontSize = 13.sp, maxLines = 1) })
                         }
                 }
                 Box(Modifier.weight(1f)) {
                     when (tab) {
-                        0 -> ResultsList(vm, onAddToList)
-                        1 -> QueueList(vm, onAddToList)
-                        2 -> FavsList(vm, onAddToList)
-                        else -> PlaylistsTab(vm, onAddToList)
+                        0 -> HomeTab(vm, goTo = { tab = it }, openList = { openListRequest = it; tab = 4 })
+                        1 -> ResultsList(vm, onAddToList)
+                        2 -> QueueList(vm, onAddToList)
+                        3 -> FavsList(vm, onAddToList)
+                        else -> PlaylistsTab(vm, onAddToList, openListRequest) { openListRequest = null }
                     }
                     vm.message?.let {
                         Text(
@@ -168,9 +175,12 @@ fun MusicolaScreen(vm: PlayerViewModel) {
                 if (vm.current != null) PlayerBar(vm, onAddToList)
             }
             addTarget?.let { t -> AddToPlaylistDialog(vm, t) { addTarget = null } }
-            vm.sharedPlaylist?.let { pl -> SharedPlaylistDialog(vm, pl) { tab = 3 } }
-            // Al abrir una playlist de YouTube (también desde un enlace compartido) se va a Resultados
-            LaunchedEffect(vm.ytOpen) { if (vm.ytOpen != null) tab = 0 }
+            vm.sharedPlaylist?.let { pl -> SharedPlaylistDialog(vm, pl) { tab = 4 } }
+            // Al abrir una playlist de YouTube (también desde un enlace compartido) se va a Resultados;
+            // al cerrarla, si venía del Inicio, se vuelve al Inicio
+            LaunchedEffect(vm.ytOpen) {
+                if (vm.ytOpen != null) tab = 1 else if (vm.consumeBackToHome()) tab = 0
+            }
         }
     }
 }
@@ -199,10 +209,14 @@ private fun SearchBar(vm: PlayerViewModel, onSearch: () -> Unit) {
         }
     }
     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+        var focused by remember { mutableStateOf(false) }
         OutlinedTextField(
             value = vm.query,
             onValueChange = { vm.onQueryChange(it) },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) vm.updateSuggestions() else vm.clearSuggestions()
+            },
             placeholder = { Text("Buscar canción, artista…") },
             leadingIcon = { Icon(Icons.Default.Search, null) },
             trailingIcon = {
@@ -224,6 +238,25 @@ private fun SearchBar(vm: PlayerViewModel, onSearch: () -> Unit) {
                 unfocusedBorderColor = Color(0xFF2A2A31),
             ),
         )
+        if (focused && vm.suggestions.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().padding(top = 6.dp).clip(RoundedCornerShape(14.dp)).background(Panel).padding(vertical = 4.dp)) {
+                if (vm.query.isBlank()) Text("Búsquedas recientes", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+                vm.suggestions.forEach { (text, recent) ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { focus.clearFocus(); onSearch(); vm.chooseSuggestion(text) }
+                            .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(if (recent) Icons.Default.History else Icons.Default.Search, null, tint = Muted, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
+                        if (recent) IconButton(onClick = { vm.forgetSearch(text) }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Close, "Quitar de recientes", tint = Muted, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
             FilterChip(selected = vm.onlySongs && !vm.searchPlaylists, onClick = { vm.chooseOnlySongs(true) }, label = { Text("Canciones") })
             FilterChip(selected = !vm.onlySongs && !vm.searchPlaylists, onClick = { vm.chooseOnlySongs(false) }, label = { Text("Vídeos") })
@@ -252,6 +285,122 @@ private fun ResultsList(vm: PlayerViewModel, onAddToList: (Track) -> Unit) {
                 TrackMenu(vm, t, onAddToList)
             }
         }
+    }
+}
+
+/** Inicio: seguir escuchando, radio de tus favoritas, tus mixes, éxitos y novedades, tus listas. */
+@Composable
+private fun HomeTab(vm: PlayerViewModel, goTo: (Int) -> Unit, openList: (String) -> Unit) {
+    LaunchedEffect(Unit) { vm.refreshHome() }
+    val cur = vm.current
+    LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
+        if (cur != null) item(key = "cont") {
+            Text("SEGUIR ESCUCHANDO", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 16.dp, top = 12.dp))
+            HomeCard(
+                image = cur.thumb, icon = null, title = cur.title,
+                sub = cur.artist + if (vm.queue.size > 1) " · ${vm.currentIndex + 1} de ${vm.queue.size} en la cola" else "",
+                gradient = false, action = if (vm.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                onAction = { vm.togglePlay() }, onClick = { goTo(2) },
+            )
+        }
+        if (vm.favs.isNotEmpty()) item(key = "favradio") {
+            HomeCard(image = null, icon = Icons.Default.Radio, title = "Radio de tus favoritas",
+                sub = "Canciones parecidas a las que te gustan", gradient = true, action = Icons.Default.PlayArrow,
+                onAction = { vm.favRadio() }, onClick = { vm.favRadio() })
+        }
+        if (vm.homeArtists.isNotEmpty()) item(key = "mixes") {
+            HomeTitle("Tus mixes")
+            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(vm.homeArtists, key = { "a" + it.name }) { a ->
+                    val info = vm.artistInfo[a.name.lowercase()]
+                    HomeTile(image = info?.thumb?.ifBlank { null } ?: a.thumb, round = true,
+                        title = "Mix de ${info?.name ?: a.name}", sub = "Sus canciones") { vm.playMixFor(a.name) }
+                }
+            }
+        }
+        vm.homeShelves.forEachIndexed { si, sh ->
+            item(key = "sh$si") {
+                HomeTitle(sh.title.ifBlank { "Para ti" })
+                LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(sh.items, key = { "s$si" + it.id }) { l ->
+                        HomeTile(image = l.thumb, round = false, title = l.title, sub = l.author,
+                            onPress = { vm.preloadYtList(l) }) { vm.openYtFromHome(l) }
+                    }
+                }
+            }
+        }
+        if (vm.homeLoading && vm.homeShelves.isEmpty()) item(key = "loading") {
+            Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Accent, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+            }
+        }
+        if (vm.playlists.isNotEmpty()) item(key = "mine") {
+            HomeTitle("Tus listas")
+            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(vm.playlists, key = { "p" + it.id }) { p ->
+                    HomeTile(image = p.tracks.firstOrNull()?.thumb, round = false, title = p.name,
+                        sub = "${p.tracks.size} canciones") { openList(p.id) }
+                }
+            }
+        }
+        if (cur == null && vm.favs.isEmpty() && vm.homeArtists.isEmpty() && vm.homeShelves.isEmpty() && !vm.homeLoading) item(key = "empty") {
+            Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                Text("Busca una canción o un artista para empezar 🎵\nLo que escuches irá llenando esta pantalla.", color = Muted)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeTitle(text: String) {
+    Text(text, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.padding(start = 16.dp, top = 18.dp, bottom = 8.dp))
+}
+
+@Composable
+private fun HomeCard(
+    image: String?, icon: ImageVector?, title: String, sub: String, gradient: Boolean,
+    action: ImageVector, onAction: () -> Unit, onClick: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).clip(RoundedCornerShape(14.dp))
+            .background(if (gradient) Brush.horizontalGradient(listOf(Accent.copy(alpha = 0.28f), Panel)) else Brush.horizontalGradient(listOf(Panel, Panel)))
+            .clickable(onClick = onClick).padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)).background(Bg), contentAlignment = Alignment.Center) {
+            if (image != null) AsyncImage(model = image, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            else if (icon != null) Icon(icon, null, tint = Accent, modifier = Modifier.size(28.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(sub, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Box(Modifier.size(44.dp).clip(CircleShape).background(Accent).clickable(onClick = onAction), contentAlignment = Alignment.Center) {
+            Icon(action, null, tint = Color.Black)
+        }
+    }
+}
+
+@Composable
+private fun HomeTile(image: String?, round: Boolean, title: String, sub: String, onPress: () -> Unit = {}, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val currentOnPress by rememberUpdatedState(onPress)
+    LaunchedEffect(interaction) {
+        interaction.interactions.collect { if (it is PressInteraction.Press) currentOnPress() }
+    }
+    Column(
+        Modifier.width(132.dp).clip(RoundedCornerShape(10.dp))
+            .clickable(interactionSource = interaction, indication = LocalIndication.current, onClick = onClick),
+        horizontalAlignment = if (round) Alignment.CenterHorizontally else Alignment.Start,
+    ) {
+        val shape = if (round) CircleShape else RoundedCornerShape(10.dp)
+        Box(Modifier.size(132.dp).clip(shape).background(Panel), contentAlignment = Alignment.Center) {
+            if (!image.isNullOrBlank()) AsyncImage(model = image, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            else Icon(if (round) Icons.Default.Radio else Icons.Default.QueueMusic, null, tint = Muted, modifier = Modifier.size(40.dp))
+        }
+        Text(title, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+        if (sub.isNotBlank()) Text(sub, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -629,8 +778,9 @@ private fun AddToPlaylistDialog(vm: PlayerViewModel, t: Track, onDismiss: () -> 
 
 /** Pestaña "Listas": índice de listas o detalle de una lista. */
 @Composable
-private fun PlaylistsTab(vm: PlayerViewModel, onAddToList: (Track) -> Unit) {
+private fun PlaylistsTab(vm: PlayerViewModel, onAddToList: (Track) -> Unit, request: String? = null, onRequestUsed: () -> Unit = {}) {
     var openId by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(request) { if (request != null) { openId = request; onRequestUsed() } }
     var creating by remember { mutableStateOf(false) }
     val pl = vm.playlists.find { it.id == openId }
 

@@ -370,4 +370,90 @@ object DirectYouTube {
         }
         return YtPlaylist(pid, title, author, dedupe(tracks).take(limit))
     }
+
+    // ---------- Inicio: éxitos y novedades de YouTube Music (igual que /api/home) ----------
+    data class HomeShelf(val title: String, val items: List<YtList>)
+
+    private fun shelfItems(sh: JSONObject): List<YtList> {
+        val arr = sh.optJSONArray("contents") ?: sh.optJSONArray("items") ?: return emptyList()
+        val out = mutableListOf<YtList>()
+        for (i in 0 until arr.length()) {
+            val c = arr.optJSONObject(i) ?: continue
+            val r = c.optJSONObject("musicTwoRowItemRenderer") ?: c.optJSONObject("musicResponsiveListItemRenderer") ?: continue
+            var pid = r.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty()
+                .let { if (it.startsWith("VL")) it.substring(2) else "" }
+            if (pid.isBlank()) {
+                var found = ""
+                walk(r) { x ->
+                    if (found.isNotBlank()) return@walk
+                    x.optJSONObject("watchPlaylistEndpoint")?.optString("playlistId")?.takeIf { it.isNotBlank() }?.let { found = it }
+                    x.optJSONObject("watchEndpoint")?.let { w ->
+                        if (w.optString("videoId").isBlank()) w.optString("playlistId").takeIf { it.isNotBlank() }?.let { found = it }
+                    }
+                }
+                pid = found
+            }
+            if (pid.isBlank() || !PL_RE.matches(pid)) continue
+            var title = text(r.opt("title"))
+            if (title.isBlank()) title = text(r.optJSONArray("flexColumns")?.optJSONObject(0)
+                ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.opt("text"))
+            val thumbs = JSONArray()
+            walk(r.opt("thumbnailRenderer") ?: r.opt("thumbnail")) { x ->
+                x.optJSONArray("thumbnails")?.let { t -> for (k in 0 until t.length()) thumbs.put(t.get(k)) }
+            }
+            out += YtList(pid, title.ifBlank { "Lista" }, text(r.opt("subtitle")), null, thumbOf(thumbs))
+        }
+        return out.distinctBy { it.id }
+    }
+
+    private fun shelves(j: JSONObject): List<HomeShelf> {
+        val out = mutableListOf<HomeShelf>()
+        walk(j) { o ->
+            val sh = o.optJSONObject("musicCarouselShelfRenderer") ?: o.optJSONObject("gridRenderer") ?: return@walk
+            val head = sh.optJSONObject("header")
+            val title = text((head?.optJSONObject("musicCarouselShelfBasicHeaderRenderer")
+                ?: head?.optJSONObject("gridHeaderRenderer"))?.opt("title"))
+            val items = shelfItems(sh)
+            if (items.size >= 3) out += HomeShelf(title, items.take(15))
+        }
+        return out
+    }
+
+    /** Estanterías de listas de YouTube Music: éxitos de España, novedades, estados de ánimo… */
+    fun musicHome(): List<HomeShelf> {
+        val all = mutableListOf<HomeShelf>()
+        for (bid in listOf("FEmusic_charts", "FEmusic_new_releases", "FEmusic_moods_and_genres", "FEmusic_home")) {
+            runCatching {
+                val body = JSONObject().put("browseId", bid)
+                if (bid == "FEmusic_charts") body.put("formData", JSONObject().put("selectedValues", JSONArray().put("ES")))
+                all += shelves(innertube("music.youtube.com", "browse", MUSIC, body))
+            }.onFailure { android.util.Log.w("Musicola", "Inicio $bid: ${it.message}") }
+        }
+        val seen = mutableSetOf<String>()
+        val final = mutableListOf<HomeShelf>()
+        for (sh in all) {
+            val items = sh.items.filter { it.id !in seen }
+            if (items.size < 3) continue
+            seen += items.map { it.id }
+            final += sh.copy(items = items)
+        }
+        if (final.isEmpty()) {
+            runCatching { searchPlaylists("éxitos españa").take(12) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                ?.let { final += HomeShelf("Éxitos en España", it) }
+        }
+        return final.take(6)
+    }
+
+    /** Sugerencias mientras escribes (las de YouTube Music). */
+    fun suggest(q: String): List<String> {
+        val j = innertube("music.youtube.com", "music/get_search_suggestions", MUSIC, JSONObject().put("input", q))
+        val out = mutableListOf<String>()
+        walk(j) { o ->
+            val r = o.optJSONObject("searchSuggestionRenderer") ?: return@walk
+            val t = r.optJSONObject("navigationEndpoint")?.optJSONObject("searchEndpoint")?.optString("query")
+                ?.takeIf { it.isNotBlank() } ?: text(r.opt("suggestion"))
+            if (t.isNotBlank()) out += t.trim()
+        }
+        return out.distinctBy { it.lowercase() }.take(8)
+    }
 }
