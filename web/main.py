@@ -853,6 +853,9 @@ def _shelf_items(sh: dict) -> list[dict]:
         if not title and r.get("flexColumns"):
             title = _text(((r["flexColumns"][0] or {}).get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text"))
         sub = _text(r.get("subtitle"))
+        if not sub and len(r.get("flexColumns") or []) > 1:
+            sub = _text(((r["flexColumns"][1] or {}).get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text"))
+            sub = sub.removeprefix("Lista · ").removeprefix("Playlist · ")
         thumbs = []
         _walk(r.get("thumbnailRenderer") or r.get("thumbnail") or {},
               lambda x: thumbs.extend(x["thumbnails"]) if isinstance(x.get("thumbnails"), list) else None)
@@ -888,13 +891,41 @@ def _shelves(j: dict) -> list[dict]:
 _home_cache: dict[str, tuple[float, dict]] = {}
 
 
+# Secciones del Inicio que no dependen del país del servidor: listas de YouTube Music encontradas
+# buscando temas en español (FEmusic_home da las del país de la IP: con WARP salían rusas).
+HOME_TOPICS = (
+    ("Éxitos en España", "éxitos españa"),
+    ("Pop en español", "pop en español"),
+    ("Reggaetón y urbano", "reggaeton éxitos"),
+    ("Rock en español", "rock en español"),
+    ("Para la fiesta", "fiesta latina éxitos"),
+)
+
+
+async def _music_playlists_for(q: str) -> list[dict]:
+    """Listas de YouTube Music (destacadas y de la comunidad) para una búsqueda."""
+    j = await _innertube("music.youtube.com", "search", MUSIC_CLIENT, {"query": q})
+    items = []
+    def look(o):
+        sh = o.get("musicShelfRenderer") or o.get("musicCardShelfRenderer")
+        if isinstance(sh, dict):
+            items.extend(_shelf_items(sh))
+    _walk(j, look)
+    seen, out = set(), []
+    for it in items:
+        if it["id"] not in seen and not it["id"].startswith(_RADIO_PREFIXES):
+            seen.add(it["id"])
+            out.append(it)
+    return out[:12]
+
+
 async def _music_home() -> dict:
     hit = _home_cache.get("home")
     if hit and hit[0] > time.time():
         return hit[1]
     shelves = []
-    # (sin FEmusic_new_releases: YouTube las da del país del servidor, no de España)
-    for bid in ("FEmusic_charts", "FEmusic_moods_and_genres", "FEmusic_home"):
+    # Solo las listas de éxitos (se piden de España); el resto, por temas en español (abajo)
+    for bid in ("FEmusic_charts",):
         try:
             body = {"browseId": bid}
             if bid == "FEmusic_charts":  # los de España (si no, YouTube usa el país del servidor)
@@ -906,6 +937,15 @@ async def _music_home() -> dict:
             shelves += got
         except Exception as e:
             print(f"[musicola] inicio {bid} falló: {e}", flush=True)
+    async def topic(title, q):
+        try:
+            return {"title": title, "from": "tema", "items": await _music_playlists_for(q)}
+        except Exception as e:
+            print(f"[musicola] inicio «{title}» falló: {e}", flush=True)
+            return None
+    for sh in await asyncio.gather(*(topic(t, q) for t, q in HOME_TOPICS)):
+        if sh and len(sh["items"]) >= 3:
+            shelves.append(sh)
     seen, final = set(), []
     for sh in shelves:
         items = [i for i in sh["items"] if i["id"] not in seen]
@@ -922,7 +962,7 @@ async def _music_home() -> dict:
                         {"id": p["id"], "title": p["title"], "sub": p["author"], "thumb": p["thumb"]} for p in pls[:12]]})
             except Exception as e:
                 print(f"[musicola] inicio (búsqueda) falló: {e}", flush=True)
-    data = {"shelves": final[:6]}
+    data = {"shelves": final[:7]}
     if final:
         _home_cache["home"] = (time.time() + 3600, data)
         # (Sin preparar todas las listas de golpe: tantas peticiones seguidas hacen que YouTube
