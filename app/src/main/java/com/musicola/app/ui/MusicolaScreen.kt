@@ -3,6 +3,18 @@ package com.musicola.app.ui
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.WindowInsets
@@ -142,6 +154,8 @@ fun MusicolaScreen(vm: PlayerViewModel) {
             var openListRequest by remember { mutableStateOf<String?>(null) }
             // Canción para la que se ha pedido "Añadir a una lista…"
             var addTarget by remember { mutableStateOf<Track?>(null) }
+            // Reproductor a pantalla completa (se abre al tocar el mini reproductor)
+            var showFull by rememberSaveable { mutableStateOf(false) }
             val onAddToList: (Track) -> Unit = { addTarget = it }
 
             // Barra de progreso: se refresca mientras suena
@@ -179,9 +193,17 @@ fun MusicolaScreen(vm: PlayerViewModel) {
                         )
                     }
                 }
-                if (vm.current != null) PlayerBar(vm, onAddToList, edge = imeOpen)
+                if (vm.current != null) MiniPlayer(vm, edge = imeOpen) { showFull = true }
                 // Barra de menú (como Spotify); se esconde mientras se escribe
                 if (!imeOpen) BottomMenu(tab, vm) { i -> tab = i; vm.prefetchTab(i - 1) }
+            }
+            AnimatedVisibility(
+                visible = showFull && vm.current != null,
+                enter = slideInVertically(tween(280)) { it },
+                exit = slideOutVertically(tween(240)) { it },
+            ) {
+                FullPlayer(vm, onAddToList, onClose = { showFull = false },
+                    onQueue = { showFull = false; tab = 2; vm.prefetchTab(1) })
             }
             addTarget?.let { t -> AddToPlaylistDialog(vm, t) { addTarget = null } }
             vm.sharedPlaylist?.let { pl -> SharedPlaylistDialog(vm, pl) { tab = 4 } }
@@ -641,77 +663,143 @@ private fun Hint(text: String) {
 }
 
 @Composable
-private fun PlayerBar(vm: PlayerViewModel, onAddToList: (Track) -> Unit, edge: Boolean = false) {
+private fun MiniPlayer(vm: PlayerViewModel, edge: Boolean = false, onOpen: () -> Unit) {
+    val t = vm.current ?: return
+    var dragX by remember { mutableFloatStateOf(0f) }
+    Box(
+        // Con la barra de menú debajo, el margen del sistema lo pone la barra
+        Modifier.fillMaxWidth().background(Bg).then(if (edge) Modifier.navigationBarsPadding() else Modifier)
+            .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 2.dp)
+    ) {
+        Box(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Panel)
+                .clickable(onClick = onOpen)
+                // Deslizar a los lados cambia de canción; hacia arriba abre el reproductor
+                .pointerInput(t.id) {
+                    detectDragGestures(
+                        onDragStart = { dragX = 0f },
+                        onDrag = { change, amount -> change.consume(); dragX += amount.x; if (amount.y < -18) onOpen() },
+                        onDragEnd = {
+                            if (dragX < -120) vm.next() else if (dragX > 120) vm.previous()
+                            dragX = 0f
+                        },
+                    )
+                }
+        ) {
+            Row(Modifier.padding(start = 6.dp, top = 6.dp, bottom = 8.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                AsyncImage(
+                    model = t.thumb, contentDescription = null, contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(42.dp).clip(RoundedCornerShape(6.dp)),
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(t.title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(t.artist, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                FavAction(vm, t)
+                Box(Modifier.size(44.dp).clip(CircleShape).clickable { vm.togglePlay() }, contentAlignment = Alignment.Center) {
+                    if (vm.isBuffering && !vm.isPlaying) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
+                    else Icon(if (vm.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, "Reproducir / pausa", modifier = Modifier.size(30.dp))
+                }
+            }
+            // Progreso fino, abajo
+            val frac = if (vm.duration > 0) (vm.position.toFloat() / vm.duration).coerceIn(0f, 1f) else 0f
+            Box(Modifier.align(Alignment.BottomStart).padding(horizontal = 8.dp).fillMaxWidth().height(2.dp)
+                .clip(RoundedCornerShape(1.dp)).background(Color.White.copy(alpha = 0.12f))) {
+                Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(Color.White))
+            }
+        }
+    }
+}
+
+/** Reproductor a pantalla completa, como el de Spotify. */
+@Composable
+private fun FullPlayer(vm: PlayerViewModel, onAddToList: (Track) -> Unit, onClose: () -> Unit, onQueue: () -> Unit) {
     val t = vm.current ?: return
     val context = LocalContext.current
     var dragging by remember { mutableStateOf(false) }
     var dragValue by remember { mutableFloatStateOf(0f) }
+    var pullDown by remember { mutableFloatStateOf(0f) }
+    BackHandler(onBack = onClose)
 
-    Column(
-        // Con la barra de menú debajo, el margen del sistema lo pone la barra
-        Modifier.fillMaxWidth().background(Panel).then(if (edge) Modifier.navigationBarsPadding() else Modifier)
-            .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp)
+    Box(
+        Modifier.fillMaxSize()
+            .graphicsLayer { translationY = pullDown }
+            .background(Brush.verticalGradient(0f to Color(0xFF3A1D2A), 0.7f to Bg))
+            // Deslizar hacia abajo lo cierra
+            .pointerInput(Unit) {
+                detectVerticalDragGestures(
+                    onDragEnd = { if (pullDown > 220f) onClose(); pullDown = 0f },
+                    onDragCancel = { pullDown = 0f },
+                ) { change, amount -> change.consume(); pullDown = (pullDown + amount).coerceAtLeast(0f) }
+            }
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { }
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            AsyncImage(
-                model = t.thumb, contentDescription = null, contentScale = ContentScale.Crop,
-                modifier = Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)),
-            )
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(t.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(t.artist, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            IconButton(onClick = { onAddToList(t) }) {
-                Icon(Icons.Default.PlaylistAdd, "Añadir a una lista", tint = Muted, modifier = Modifier.size(22.dp))
-            }
-            IconButton(onClick = { shareTrack(context, t) }) {
-                Icon(Icons.Default.Share, "Compartir canción", tint = Muted, modifier = Modifier.size(22.dp))
-            }
-            FavAction(vm, t)
-        }
-
-        val dur = vm.duration.coerceAtLeast(1L)
-        Slider(
-            value = if (dragging) dragValue else (vm.position.toFloat() / dur).coerceIn(0f, 1f),
-            onValueChange = { dragging = true; dragValue = it },
-            onValueChangeFinished = { vm.seekTo((dragValue * dur).toLong()); dragging = false },
-            colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent),
-            modifier = Modifier.height(28.dp),
-        )
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(fmt(if (dragging) (dragValue * dur).toLong() else vm.position), color = Muted, fontSize = 12.sp)
-            Text(fmt(vm.duration), color = Muted, fontSize = 12.sp)
-        }
-
-        Row(
-            Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 8.dp)
         ) {
-            IconButton(onClick = vm::toggleShuffle) {
-                Icon(Icons.Default.Shuffle, "Aleatorio", tint = if (vm.shuffle) Accent else Muted)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onClose) { Icon(Icons.Default.KeyboardArrowDown, "Cerrar", Modifier.size(32.dp)) }
+                Text("SONANDO AHORA", color = Muted, fontSize = 12.sp, letterSpacing = 1.sp,
+                    textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
+                IconButton(onClick = onQueue) { Icon(Icons.Default.QueueMusic, "Ver la cola") }
             }
-            IconButton(onClick = vm::previous) { Icon(Icons.Default.SkipPrevious, "Anterior", Modifier.size(32.dp)) }
-            Box(
-                Modifier.size(56.dp).clip(CircleShape).background(Color(0xFFECECF1)).clickable { vm.togglePlay() },
-                contentAlignment = Alignment.Center,
-            ) {
-                if (vm.isBuffering && !vm.isPlaying) {
-                    CircularProgressIndicator(color = Bg, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
-                } else {
-                    Icon(if (vm.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        "Reproducir", tint = Bg, modifier = Modifier.size(32.dp))
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                AsyncImage(
+                    model = t.thumb, contentDescription = null, contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(10.dp)).background(Panel),
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(t.title, fontWeight = FontWeight.Bold, fontSize = 22.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(t.artist, color = Muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                FavAction(vm, t)
+            }
+            Spacer(Modifier.height(12.dp))
+            val dur = vm.duration.coerceAtLeast(1L)
+            Slider(
+                value = if (dragging) dragValue else (vm.position.toFloat() / dur).coerceIn(0f, 1f),
+                onValueChange = { dragging = true; dragValue = it },
+                onValueChangeFinished = { vm.seekTo((dragValue * dur).toLong()); dragging = false },
+                colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White,
+                    inactiveTrackColor = Color.White.copy(alpha = 0.2f)),
+                modifier = Modifier.height(28.dp),
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(fmt(if (dragging) (dragValue * dur).toLong() else vm.position), color = Muted, fontSize = 12.sp)
+                Text(fmt(vm.duration), color = Muted, fontSize = 12.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = vm::toggleShuffle) {
+                    Icon(Icons.Default.Shuffle, "Aleatorio", tint = if (vm.shuffle) Accent else Muted)
+                }
+                IconButton(onClick = vm::previous, modifier = Modifier.size(56.dp)) { Icon(Icons.Default.SkipPrevious, "Anterior", Modifier.size(40.dp)) }
+                Box(
+                    Modifier.size(68.dp).clip(CircleShape).background(Color.White).clickable { vm.togglePlay() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (vm.isBuffering && !vm.isPlaying) CircularProgressIndicator(color = Bg, strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
+                    else Icon(if (vm.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, "Reproducir", tint = Bg, modifier = Modifier.size(38.dp))
+                }
+                IconButton(onClick = vm::next, modifier = Modifier.size(56.dp)) { Icon(Icons.Default.SkipNext, "Siguiente", Modifier.size(40.dp)) }
+                IconButton(onClick = vm::cycleRepeat) {
+                    Icon(
+                        if (vm.repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
+                        "Repetir", tint = if (vm.repeatMode != Player.REPEAT_MODE_OFF) Accent else Muted,
+                    )
                 }
             }
-            IconButton(onClick = vm::next) { Icon(Icons.Default.SkipNext, "Siguiente", Modifier.size(32.dp)) }
-            IconButton(onClick = vm::toggleRadio) {
-                Icon(Icons.Default.Radio, "Modo radio", tint = if (vm.radio) Accent else Muted)
-            }
-            IconButton(onClick = vm::cycleRepeat) {
-                Icon(
-                    if (vm.repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
-                    "Repetir", tint = if (vm.repeatMode != Player.REPEAT_MODE_OFF) Accent else Muted,
-                )
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = vm::toggleRadio) {
+                    Icon(Icons.Default.Radio, "Modo radio", tint = if (vm.radio) Accent else Muted)
+                }
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = { onAddToList(t) }) { Icon(Icons.Default.PlaylistAdd, "Añadir a una lista", tint = Muted) }
+                IconButton(onClick = { shareTrack(context, t) }) { Icon(Icons.Default.Share, "Compartir canción", tint = Muted) }
             }
         }
     }
