@@ -741,8 +741,11 @@ private fun FullPlayer(vm: PlayerViewModel, onAddToList: (Track) -> Unit, onClos
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) { Icon(Icons.Default.KeyboardArrowDown, "Cerrar", Modifier.size(32.dp)) }
                 Text("SONANDO AHORA", color = Muted, fontSize = 12.sp, letterSpacing = 1.sp,
-                    textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
-                IconButton(onClick = onQueue) { Icon(Icons.Default.QueueMusic, "Ver la cola") }
+                    textAlign = TextAlign.Center, maxLines = 1, modifier = Modifier.weight(1f))
+                // Añadir a una lista, compartir y la cola, juntos arriba a la derecha
+                IconButton(onClick = { onAddToList(t) }) { Icon(Icons.Default.PlaylistAdd, "Añadir a una lista", tint = Muted) }
+                IconButton(onClick = { shareTrack(context, t) }) { Icon(Icons.Default.Share, "Compartir canción", tint = Muted) }
+                IconButton(onClick = onQueue) { Icon(Icons.Default.QueueMusic, "Ver la cola", tint = Muted) }
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 AsyncImage(
@@ -791,16 +794,11 @@ private fun FullPlayer(vm: PlayerViewModel, onAddToList: (Track) -> Unit, onClos
                         "Repetir", tint = if (vm.repeatMode != Player.REPEAT_MODE_OFF) Accent else Muted,
                     )
                 }
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = vm::toggleRadio) {
                     Icon(Icons.Default.Radio, "Modo radio", tint = if (vm.radio) Accent else Muted)
                 }
-                Spacer(Modifier.weight(1f))
-                IconButton(onClick = { onAddToList(t) }) { Icon(Icons.Default.PlaylistAdd, "Añadir a una lista", tint = Muted) }
-                IconButton(onClick = { shareTrack(context, t) }) { Icon(Icons.Default.Share, "Compartir canción", tint = Muted) }
             }
+            Spacer(Modifier.height(16.dp))
         }
     }
 }
