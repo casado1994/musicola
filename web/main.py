@@ -707,7 +707,8 @@ def _parse_pl_videos(j: dict) -> tuple[list[dict], str | None]:
             _walk(lv.get("contentImage") or {}, lambda x: badges.append(x["thumbnailBadgeViewModel"].get("text", ""))
                   if isinstance(x.get("thumbnailBadgeViewModel"), dict) else None)
             dur = next((d for d in (_secs(b.strip()) for b in badges) if d), None)
-            tracks.append(_track(lv["contentId"], _text(meta.get("title")), parts[0] if parts else "", dur))
+            if _text(meta.get("title")).strip():  # sin título: vídeo eliminado o privado
+                tracks.append(_track(lv["contentId"], _text(meta.get("title")), parts[0] if parts else "", dur))
             return
         # La página siguiente: un continuationCommand en cualquier parte (YouTube cambia dónde lo pone)
         cc = o.get("continuationCommand")

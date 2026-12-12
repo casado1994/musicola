@@ -317,7 +317,7 @@ object DirectYouTube {
                 if (id.isNotBlank() && lv.optString("contentType").endsWith("VIDEO")) {
                     val (title, parts) = lockupMeta(lv)
                     val dur = badgesOf(lv.opt("contentImage")).map { seconds(it.trim()) }.firstOrNull { it > 0 } ?: 0L
-                    tracks += track(id, title, parts.firstOrNull().orEmpty(), dur)
+                    if (title.isNotBlank()) tracks += track(id, title, parts.firstOrNull().orEmpty(), dur) // sin título: eliminado o privado
                 }
                 return@walk
             }
