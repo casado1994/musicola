@@ -703,13 +703,17 @@ def _parse_pl_videos(j: dict) -> tuple[list[dict], str | None]:
             meta = ((lv.get("metadata") or {}).get("lockupMetadataViewModel") or {})
             rows = (((meta.get("metadata") or {}).get("contentMetadataViewModel") or {}).get("metadataRows")) or []
             parts = [_text(p.get("text")) for r in rows for p in r.get("metadataParts") or []]
-            tracks.append(_track(lv["contentId"], _text(meta.get("title")), parts[0] if parts else "", None))
+            badges = []
+            _walk(lv.get("contentImage") or {}, lambda x: badges.append(x["thumbnailBadgeViewModel"].get("text", ""))
+                  if isinstance(x.get("thumbnailBadgeViewModel"), dict) else None)
+            dur = next((d for d in (_secs(b.strip()) for b in badges) if d), None)
+            tracks.append(_track(lv["contentId"], _text(meta.get("title")), parts[0] if parts else "", dur))
             return
         c = o.get("continuationItemRenderer")
         if isinstance(c, dict):
-            tok = (((c.get("continuationEndpoint") or {}).get("continuationCommand")) or {}).get("token")
-            if tok:
-                token.append(tok)
+            # El token puede ir directo o dentro de un commandExecutorCommand: se busca dentro
+            _walk(c, lambda x: token.append(x["continuationCommand"]["token"])
+                  if isinstance(x.get("continuationCommand"), dict) and x["continuationCommand"].get("token") else None)
 
     _walk(j, item)
     return tracks, (token[-1] if token else None)
@@ -730,6 +734,13 @@ def _pl_header(j: dict) -> dict:
             author = author or _text(po.get("ownerText"))
     _walk(j.get("header") or {}, look)
     if not author:
+        stack = []
+        _walk(j.get("header") or {}, lambda o: stack.append(_text(o["avatarStackViewModel"].get("text")))
+              if isinstance(o.get("avatarStackViewModel"), dict) else None)
+        author = next((t for t in stack if t), "")
+        for pre in ("de ", "by ", "De ", "By "):
+            author = author.removeprefix(pre)
+    if not author:
         found = []
         def own(o):
             if found:
@@ -739,7 +750,7 @@ def _pl_header(j: dict) -> dict:
                 for row in r.get("metadataRows") or []:
                     for p in row.get("metadataParts") or []:
                         t = _text(p.get("text"))
-                        if t:
+                        if t and t.lower() not in ("lista de reproducción", "playlist", "lista"):
                             found.append(t)
                             return
         _walk(j.get("header") or {}, own)

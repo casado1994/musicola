@@ -181,3 +181,10 @@ button svg { width: 24px; height: 24px; fill: currentColor; display: block; }
 .artist-play { width: 44px; height: 44px; border-radius: 50%; border: 0; background: var(--accent); color: #000;
   display: flex; align-items: center; justify-content: center; flex-shrink: 0; cursor: pointer; }
 .artist-play svg { width: 24px; height: 24px; fill: currentColor; }
+
+/* Playlists de YouTube */
+#ytpl-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#ytpl-count { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#ytpl-back { color: var(--text); }
+#ytpl-head { padding-bottom: 4px; }
+#ytpl-head.hidden { display: none; }

@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
-  <link rel="stylesheet" href="/style.css?v=43">
+  <link rel="stylesheet" href="/style.css?v=44">
 </head>
 <body>
   <header>
@@ -22,6 +22,7 @@
   <div class="modes" role="radiogroup" aria-label="Tipo de búsqueda">
     <button data-mode="songs" class="chip on" role="radio">Canciones</button>
     <button data-mode="videos" class="chip" role="radio">Vídeos</button>
+    <button data-mode="playlists" class="chip" role="radio">Playlists</button>
   </div>
 
   <nav class="tabs">
@@ -33,6 +34,14 @@
 
   <main>
     <div id="artist-card" class="artist-card hidden" role="button" tabindex="0"></div>
+    <ul id="ytlists" class="list hidden"></ul>
+    <div id="ytpl-head" class="pl-head hidden">
+      <button id="ytpl-back" class="icon small" title="Volver a las playlists"></button>
+      <div class="pl-title"><div id="ytpl-name"></div><div id="ytpl-count"></div></div>
+      <button id="ytpl-shuffle" class="icon small" title="Aleatorio"></button>
+      <button id="ytpl-play" class="icon small" title="Reproducir todo"></button>
+      <button id="ytpl-save" class="icon small" title="Guardar en mis listas"></button>
+    </div>
     <ul id="results" class="list"></ul>
     <div id="queue-bar" class="list-bar hidden">
       <button id="btn-clear-queue" class="text-btn">Vaciar cola</button>
@@ -97,6 +106,6 @@
   <div id="toast" class="toast" role="status"></div>
 
   <audio id="audio" preload="auto"></audio>
-  <script src="/app.js?v=43"></script>
+  <script src="/app.js?v=44"></script>
 </body>
 </html>

@@ -51,7 +51,7 @@ const state = {
   shuffle: load("shuffle", false),
   repeat: load("repeat", "off"), // off | all | one
   radio: load("radio", false),
-  mode: load("mode", "songs"), // "songs" (YouTube Music) o "videos" (YouTube)
+  mode: load("mode", "songs"), // "songs" (YouTube Music), "videos" (YouTube) o "playlists" (listas de YouTube)
   played: load("played", []), // ids escuchados recientemente (para que la radio no repita)
   results: [],
 };
@@ -93,6 +93,7 @@ function renderList(el, tracks, mode) {
 }
 function renderAll() {
   renderList($("#results"), state.results, "results");
+  renderYt();
   renderList($("#queue"), state.queue, "queue");
   renderList($("#favs"), state.favs, "favs");
   renderPlaylists();
@@ -643,6 +644,7 @@ for (const [id, mode] of [["#results", "results"], ["#queue", "queue"], ["#favs"
         if (mode === "queue") playIndex(i);
         else if (mode === "favs") { state.queue = [...state.favs]; playIndex(i); } // reproduce la lista de favoritos
         else if (mode === "pl") { playPlaylist(openPlaylist(), i); return; }
+        else if (yt && yt.open && state.results === yt.open.tracks) { playPlaylist(yt.open, i); return; } // playlist de YouTube: desde esa canción
         else playNow(t);
         break;
       case "radio": startRadio(t); return;
@@ -702,7 +704,7 @@ for (const [id, mode] of [["#results", "results"], ["#queue", "queue"], ["#favs"
 document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => {
   document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("active", x === b));
   for (const id of ["results", "queue", "favs", "lists"]) $("#" + id).classList.toggle("hidden", id !== b.dataset.tab);
-  currentTab = b.dataset.tab; updateQueueBar(); renderArtistCard();
+  currentTab = b.dataset.tab; updateQueueBar(); renderArtistCard(); renderYt();
   // Al mirar la cola o los favoritos, se preparan sus canciones
   if (b.dataset.tab === "queue") prefetchMany(state.queue.slice(Math.max(0, state.index), state.index + 6).map((t) => t.id));
   if (b.dataset.tab === "favs") prefetchMany(state.favs.slice(0, 6).map((t) => t.id));
@@ -722,7 +724,9 @@ function renderModes() {
 document.querySelectorAll(".modes .chip").forEach((c) => c.onclick = () => {
   if (state.mode === c.dataset.mode) return;
   state.mode = c.dataset.mode; persist(); renderModes();
+  yt.open = null; yt.lists = []; state.results = []; renderAll();
   if ($("#q").value.trim()) runSearch($("#q").value);
+  else setStatus(state.mode === "playlists" ? "Busca playlists de YouTube por nombre, artista o estilo." : "");
 });
 renderModes();
 
@@ -796,7 +800,11 @@ async function runSearch(q, { typing = false } = {}) {
   // ¿Un enlace de lista de Musicola? Se abre la lista
   if (/#list=[zj][\w-]+/.test(q)) { if (!typing) { $("#q").value = ""; $("#q").blur(); openSharedPlaylistCode(q); } return; }
   const linkId = youtubeId(q);
+  const listId = ytListId(q);
+  if (listId && !linkId) { if (!typing) { $("#q").value = ""; $("#q").blur(); openYtList({ id: listId }); } return; }
   if (linkId) { if (!typing) { $("#q").value = ""; openShared(linkId, true); } return; }
+  if (state.mode === "playlists") return searchYtLists(q, { typing });
+  if (yt.open) { yt.open = null; state.results = []; }
   const seq = ++searchSeq; // si llega una búsqueda más nueva, esta se descarta
   if (!typing) { $("#q").blur(); state.results = []; renderAll(); }
   if (artistMix && artistMix.q !== q) { artistMix = null; renderArtistCard(); }
@@ -1300,3 +1308,115 @@ async function playArtistMix() {
   playIndex(0);
   toast(`Mix de ${m.artist}: ${tracks.length} canciones`);
 }
+
+// ---------- Playlists de YouTube ----------
+// Modo «Playlists»: se buscan listas de YouTube; al tocar una se ven sus canciones y se puede
+// reproducir entera, en aleatorio o guardarla en «Listas». También vale pegar el enlace de una.
+var yt = { lists: [], open: null, q: "" }; // open = {id, title, author, tracks}  (var: renderAll la usa antes de esta línea)
+function ytListId(text) {
+  const m = String(text).match(/[?&]list=([A-Za-z0-9_-]{10,64})/);
+  return m ? m[1] : null;
+}
+function ytSub(p) {
+  const bits = [p.author, p.count ? `${p.count} ${p.count === 1 ? "vídeo" : "vídeos"}` : ""].filter(Boolean);
+  return bits.join(" · ");
+}
+function renderYt() {
+  if (!yt) return;
+  const onResults = currentTab === "results";
+  const showLists = onResults && state.mode === "playlists" && !yt.open;
+  $("#ytlists").classList.toggle("hidden", !showLists);
+  $("#ytpl-head").classList.toggle("hidden", !(onResults && yt.open));
+  $("#results").classList.toggle("hidden", !onResults || showLists);
+  if (showLists) {
+    $("#ytlists").innerHTML = yt.lists.map((p, i) => `
+      <li class="item pl-item" data-i="${i}">
+        <div class="pl-cover" data-act="open">${p.thumb ? `<img src="${esc(p.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : icon("list")}</div>
+        <div class="meta" data-act="open"><div class="title">${esc(p.title)}</div><div class="sub">${esc(ytSub(p))}</div></div>
+        <div class="actions"><button data-act="play" title="Reproducir">${p.loading ? '<span class="spinner"></span>' : icon("play")}</button></div>
+      </li>`).join("");
+  }
+  if (yt.open) {
+    $("#ytpl-name").textContent = yt.open.title || "Playlist de YouTube";
+    $("#ytpl-count").textContent = [yt.open.author, nCanciones(yt.open.tracks.length)].filter(Boolean).join(" · ");
+  }
+}
+$("#ytpl-back").innerHTML = icon("back");
+$("#ytpl-shuffle").innerHTML = icon("shuffle");
+$("#ytpl-play").innerHTML = icon("play");
+$("#ytpl-save").innerHTML = icon("listAdd");
+
+let ytSeq = 0;
+async function searchYtLists(q, { typing = false } = {}) {
+  const seq = ++ytSeq;
+  if (artistMix) { artistMix = null; renderArtistCard(); }
+  if (currentTab !== "results") document.querySelector('.tabs button[data-tab="results"]').click();
+  if (!typing) $("#q").blur();
+  yt.open = null; state.results = [];
+  if (!yt.lists.length || !typing) { yt.lists = []; setStatus("Buscando playlists…"); }
+  renderAll();
+  try {
+    const r = await fetch(withToken(`/api/playlists?q=${encodeURIComponent(q)}`));
+    if (seq !== ytSeq) return;
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.status);
+    const lists = await r.json();
+    if (seq !== ytSeq || state.mode !== "playlists") return;
+    yt.lists = lists; yt.q = q;
+    setStatus(lists.length ? "" : "No se encontraron playlists.");
+  } catch (e) { if (seq === ytSeq) setStatus("Error: " + e.message); }
+  renderAll();
+}
+
+const ytCache = new Map(); // id → lista ya cargada
+async function loadYtList(p) {
+  if (ytCache.has(p.id)) return ytCache.get(p.id);
+  const r = await fetch(withToken(`/api/playlist/${encodeURIComponent(p.id)}`));
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `error ${r.status}`);
+  const d = await r.json();
+  const list = { id: p.id, title: d.title || p.title || "", author: d.author || p.author || "", tracks: d.tracks || [] };
+  ytCache.set(p.id, list);
+  return list;
+}
+async function openYtList(p, { play = false } = {}) {
+  if (currentTab !== "results") document.querySelector('.tabs button[data-tab="results"]').click();
+  p.loading = true; renderYt();
+  if (!play) setStatus("Abriendo playlist…");
+  try {
+    const list = await loadYtList(p);
+    if (!list.tracks.length) throw new Error("la lista está vacía");
+    if (play) { playPlaylist(list); toast(`${list.title || "Playlist"}: ${nCanciones(list.tracks.length)}`); }
+    else {
+      yt.open = list; state.results = list.tracks;
+      prefetchMany(list.tracks.slice(0, 6).map((t) => t.id));
+      $("main").scrollTop = 0;
+    }
+    setStatus("");
+  } catch (e) { setStatus("No se pudo abrir la playlist: " + e.message); }
+  p.loading = false; renderAll();
+}
+$("#ytlists").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-act]"); const li = e.target.closest(".pl-item");
+  if (!btn || !li) return;
+  const p = yt.lists[+li.dataset.i]; if (!p || p.loading) return;
+  openYtList(p, { play: btn.dataset.act === "play" });
+});
+// Al tocar una playlist se empieza a cargar ya (antes de levantar el dedo)
+$("#ytlists").addEventListener("pointerdown", (e) => {
+  const li = e.target.closest(".pl-item"); const p = li && yt.lists[+li.dataset.i];
+  if (p && !ytCache.has(p.id)) loadYtList(p).catch(() => {});
+}, { passive: true });
+$("#ytpl-back").onclick = () => {
+  yt.open = null; state.results = []; renderAll();
+  if (state.mode !== "playlists") setStatus("");
+};
+$("#ytpl-play").onclick = () => playPlaylist(yt.open);
+$("#ytpl-shuffle").onclick = () => playPlaylist(yt.open, 0, true);
+$("#ytpl-save").onclick = () => {
+  const l = yt.open; if (!l) return;
+  const name = (l.title || "Playlist de YouTube").slice(0, 80);
+  askName("Guardar en mis listas", name, "Guardar", (n) => {
+    const pl = { id: "p" + Date.now().toString(36), name: n.trim(), tracks: l.tracks.map((t) => ({ ...t })) };
+    state.playlists.unshift(pl);
+    persist(); renderAll(); toast(`Lista «${pl.name}» guardada`);
+  });
+};
