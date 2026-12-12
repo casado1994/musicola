@@ -380,7 +380,13 @@ async def _innertube(host: str, endpoint: str, client: dict, body: dict) -> dict
                                       "hl": "es", "gl": "ES"}}, **body}
     origin = f"https://{host}"
     last = None
-    for route in ROUTES.values():  # búsqueda y radio: ruta directa y, si falla, WARP
+    # Búsquedas, sugerencias, Inicio, listas…: primero por WARP (si está conectado) y, si falla, por
+    # la ruta directa. Así la IP directa del servidor hace muchas menos peticiones y YouTube tarda
+    # más en tomarla por un robot (lo que más importa de ella es el audio).
+    routes = list(ROUTES.values())
+    if endpoint != "player":
+        routes.sort(key=lambda r: 0 if r.proxy else 1)
+    for route in routes:
         if not route.up or route.api is None:
             continue
         try:

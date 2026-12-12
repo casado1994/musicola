@@ -1667,7 +1667,7 @@ function updateSuggest() {
   const q = $("#q").value;
   const ql = q.trim().toLowerCase();
   clearTimeout(suggestTimer);
-  if (!ql || youtubeId(q) || MUSICOLA_LIST_RE.test(q) || /^https?:/i.test(q)) return renderSuggest(ql ? "" : q, []);
+  if (!ql || ql.length < 2 || youtubeId(q) || MUSICOLA_LIST_RE.test(q) || /^https?:/i.test(q)) return renderSuggest(ql.length < 2 ? q : "", []);
   if (suggestCache.has(ql)) return renderSuggest(q, suggestCache.get(ql));
   renderSuggest(q, []);
   const seq = ++suggestSeq;
@@ -1678,7 +1678,7 @@ function updateSuggest() {
       suggestCache.set(ql, list);
       if (seq === suggestSeq && $("#q").value.trim().toLowerCase() === ql) renderSuggest($("#q").value, list);
     } catch {}
-  }, 150);
+  }, 250);
 }
 function chooseSuggest(t) {
   $("#q").value = t; hideSuggest(); clearTimeout(typingTimer);
