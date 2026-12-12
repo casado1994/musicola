@@ -1,6 +1,12 @@
 package com.musicola.app.ui
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.Mic
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.filled.ArrowBack
@@ -172,6 +178,26 @@ fun MusicolaScreen(vm: PlayerViewModel) {
 @Composable
 private fun SearchBar(vm: PlayerViewModel, onSearch: () -> Unit) {
     val focus = LocalFocusManager.current
+    val context = LocalContext.current
+    // Búsqueda por voz: el reconocedor de voz de Android (no hace falta pedir permiso de micrófono)
+    val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val text = r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
+        if (r.resultCode == Activity.RESULT_OK && !text.isNullOrEmpty()) {
+            vm.query = text
+            focus.clearFocus(); onSearch(); vm.search()
+        }
+    }
+    val listen = {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, if (vm.searchPlaylists) "Di qué playlist buscas" else "Di qué quieres escuchar")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+        try { voice.launch(intent) } catch (_: ActivityNotFoundException) {
+            android.widget.Toast.makeText(context, "Este móvil no tiene reconocimiento de voz", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
         OutlinedTextField(
             value = vm.query,
@@ -180,8 +206,11 @@ private fun SearchBar(vm: PlayerViewModel, onSearch: () -> Unit) {
             placeholder = { Text("Buscar canción, artista…") },
             leadingIcon = { Icon(Icons.Default.Search, null) },
             trailingIcon = {
-                if (vm.query.isNotEmpty()) IconButton(onClick = { vm.query = "" }) {
-                    Icon(Icons.Default.Clear, "Borrar")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (vm.query.isNotEmpty()) IconButton(onClick = { vm.query = "" }) {
+                        Icon(Icons.Default.Clear, "Borrar")
+                    }
+                    IconButton(onClick = listen) { Icon(Icons.Default.Mic, "Buscar con la voz", tint = Accent) }
                 }
             },
             singleLine = true,

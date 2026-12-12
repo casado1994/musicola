@@ -10,13 +10,14 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
-  <link rel="stylesheet" href="/style.css?v=44">
+  <link rel="stylesheet" href="/style.css?v=45">
 </head>
 <body>
   <header>
     <h1>Musicola</h1>
     <form id="search-form" autocomplete="off">
       <input id="q" type="search" placeholder="Buscar canción, artista…" enterkeyhint="search">
+      <button id="btn-voice" type="button" class="voice-btn hidden" title="Buscar con la voz" aria-label="Buscar con la voz"></button>
     </form>
   </header>
   <div class="modes" role="radiogroup" aria-label="Tipo de búsqueda">
@@ -106,6 +107,6 @@
   <div id="toast" class="toast" role="status"></div>
 
   <audio id="audio" preload="auto"></audio>
-  <script src="/app.js?v=44"></script>
+  <script src="/app.js?v=45"></script>
 </body>
 </html>

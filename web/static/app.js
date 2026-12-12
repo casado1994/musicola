@@ -24,6 +24,7 @@ const ICON = {
   add: "M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z",
   more: "M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z",
   listAdd: "M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z",
+  mic: "M12 14c1.66 0 2.99-1.34 2.99-3L15 5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z",
   list: "M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z",
   back: "M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z",
   edit: "M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34a.996.996 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z",
@@ -1420,3 +1421,44 @@ $("#ytpl-save").onclick = () => {
     persist(); renderAll(); toast(`Lista «${pl.name}» guardada`);
   });
 };
+
+// ---------- Búsqueda por voz ----------
+// Reconocimiento de voz del navegador (Chrome, Edge, Safari…). Si no lo tiene, el botón no sale.
+(function setupVoice() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = $("#btn-voice");
+  if (!SR || !btn) return;
+  btn.innerHTML = icon("mic");
+  btn.classList.remove("hidden");
+  $("#search-form").classList.add("has-voice");
+  let rec = null, finalText = "";
+  const stop = () => { btn.classList.remove("listening"); $("#q").placeholder = "Buscar canción, artista…"; };
+  btn.onclick = () => {
+    if (rec) { rec.stop(); return; } // segundo toque: deja de escuchar
+    try { rec = new SR(); } catch { return toast("Este navegador no permite buscar con la voz"); }
+    rec.lang = "es-ES";
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.maxAlternatives = 1;
+    finalText = "";
+    clearTimeout(typingTimer);
+    rec.onstart = () => { btn.classList.add("listening"); $("#q").value = ""; $("#q").placeholder = "Te escucho…"; };
+    rec.onresult = (e) => {
+      let text = "";
+      for (let i = 0; i < e.results.length; i++) text += e.results[i][0].transcript;
+      $("#q").value = text;
+      if (e.results[e.results.length - 1].isFinal) finalText = text.trim();
+    };
+    rec.onerror = (e) => {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") toast("Permite el micrófono para buscar con la voz");
+      else if (e.error === "no-speech") toast("No te he oído. Prueba otra vez");
+      else if (e.error !== "aborted") toast("No se pudo usar el micrófono");
+    };
+    rec.onend = () => {
+      rec = null; stop();
+      const q = (finalText || $("#q").value).trim();
+      if (q) { $("#q").value = q; runSearch(q); }
+    };
+    try { rec.start(); } catch { rec = null; stop(); toast("No se pudo usar el micrófono"); }
+  };
+})();
