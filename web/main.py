@@ -1504,6 +1504,26 @@ def _reject(route: Route):
         print(f"[musicola] '{route.fast.name}' en pausa 30 min: YouTube corta las canciones a mitad", flush=True)
 
 
+def _block_route_audio(route: Route):
+    """YouTube no deja bajar el audio por esta salida (403 aunque la URL es nueva): se aparta la
+    salida entera 30 min (vía rápida y yt-dlp), si queda otra que funcione."""
+    proxy = route.proxy
+    others = [st for st in STRATEGIES if st.proxy != proxy and st.available()] + \
+             [r.fast for r in ROUTES.values() if r is not route and r.up and r.fast.available()]
+    if not others:
+        return  # es la única salida: mejor seguir intentándolo que quedarse sin música
+    until = time.time() + 30 * 60
+    msg = "YouTube no deja bajar el audio por esta salida (403)"
+    for st in [route.fast] + [st for st in STRATEGIES if st.proxy == proxy]:
+        st.paused_until = max(st.paused_until, until)
+        st.last_error = msg
+    # Las URLs guardadas de esta salida tampoco sirven
+    for v, (exp, d) in list(_url_cache.items()):
+        if (d.get("via") or "directa") == route.name or d.get("route") == route.name:
+            _url_cache.pop(v, None)
+    print(f"[musicola] salida '{route.name}' apartada 30 min: {msg}", flush=True)
+
+
 async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: int | None):
     """Abre la descarga desde YouTube a partir de 'start'. Si YouTube la rechaza (URL caducada, o
     IP marcada que solo deja bajar el principio), se pide una URL nueva por OTRA vía."""
@@ -1533,6 +1553,9 @@ async def _open_upstream(client: httpx.AsyncClient, vid: str, start: int, end: i
                 avoid = info["via"]
                 if up.status_code == 403:
                     _reject(route)
+            if attempt > 0 and up.status_code == 403:
+                # Dos URLs seguidas rechazadas por la misma salida: es la salida, no la URL
+                _block_route_audio(route)
             print(f"[musicola] {vid}: YouTube rechazó la descarga desde {start} ({up.status_code}, "
                   f"vía {info.get('via') or 'yt-dlp'}); se reintenta" + (f" sin '{avoid}'" if avoid else ""), flush=True)
             continue
