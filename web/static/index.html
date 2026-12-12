@@ -10,9 +10,9 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
-  <link rel="stylesheet" href="/style.css?v=47">
+  <link rel="stylesheet" href="/style.css?v=48">
 </head>
-<body>
+<body data-tab="home">
   <header>
     <h1>Musicola</h1>
     <form id="search-form" autocomplete="off">
@@ -26,14 +26,6 @@
     <button data-mode="videos" class="chip" role="radio">Vídeos</button>
     <button data-mode="playlists" class="chip" role="radio">Playlists</button>
   </div>
-
-  <nav class="tabs">
-    <button data-tab="home" class="active">Inicio</button>
-    <button data-tab="results">Resultados</button>
-    <button data-tab="queue">Cola <span id="queue-count"></span></button>
-    <button data-tab="favs">Favoritos</button>
-    <button data-tab="lists">Listas <span id="lists-count"></span></button>
-  </nav>
 
   <main>
     <section id="home" class="home"></section>
@@ -103,6 +95,14 @@
       <button id="btn-repeat" class="icon small" title="Repetir"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg></button>
       <button id="btn-radio" class="icon small radio" title="Modo radio: añade canciones parecidas al acabar la cola"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.24 6.15C2.51 6.43 2 7.17 2 8v12c0 1.1.89 2 2 2h16c1.11 0 2-.9 2-2V8c0-1.11-.89-2-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm13-8h-2v-2h-2v2H4V8h16v4z"/></svg></button>
     </div>
+    <!-- Barra de menú (como Spotify) -->
+    <nav class="tabs bottomnav" aria-label="Menú">
+      <button data-tab="home" class="active"><span class="ni" data-icon="home"></span><span class="nl">Inicio</span></button>
+      <button data-tab="results"><span class="ni" data-icon="search"></span><span class="nl">Buscar</span></button>
+      <button data-tab="queue"><span class="ni" data-icon="queue"></span><span class="nl">Cola</span><span id="queue-count" class="nc"></span></button>
+      <button data-tab="favs"><span class="ni" data-icon="fav"></span><span class="nl">Favoritos</span></button>
+      <button data-tab="lists"><span class="ni" data-icon="library"></span><span class="nl">Listas</span><span id="lists-count" class="nc"></span></button>
+    </nav>
   </footer>
 
   <div id="menu" class="menu hidden" role="menu"></div>
@@ -110,6 +110,6 @@
   <div id="toast" class="toast" role="status"></div>
 
   <audio id="audio" preload="auto"></audio>
-  <script src="/app.js?v=47"></script>
+  <script src="/app.js?v=48"></script>
 </body>
 </html>

@@ -25,6 +25,10 @@ const ICON = {
   more: "M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z",
   listAdd: "M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z",
   mic: "M12 14c1.66 0 2.99-1.34 2.99-3L15 5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z",
+  home: "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z",
+  search: "M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z",
+  queue: "M3 10h11v2H3zm0-4h11v2H3zm0 8h7v2H3zm13-1v8l6-4z",
+  library: "M20 2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-2 5h-3v5.5a2.5 2.5 0 0 1-5 0 2.5 2.5 0 0 1 2.5-2.5c.57 0 1.08.19 1.5.51V5h4v2zM4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6z",
   list: "M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z",
   back: "M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z",
   edit: "M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34a.996.996 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z",
@@ -103,8 +107,8 @@ function renderAll() {
   renderList($("#queue"), state.queue, "queue");
   renderList($("#favs"), state.favs, "favs");
   renderPlaylists();
-  $("#lists-count").textContent = state.playlists.length ? `(${state.playlists.length})` : "";
-  $("#queue-count").textContent = state.queue.length ? `(${state.queue.length})` : "";
+  $("#lists-count").textContent = state.playlists.length ? String(state.playlists.length) : "";
+  $("#queue-count").textContent = state.queue.length ? String(state.queue.length) : "";
   updateQueueBar();
   const t = current();
   $("#np-title").textContent = t ? t.title : "Nada sonando";
@@ -707,11 +711,15 @@ for (const [id, mode] of [["#results", "results"], ["#queue", "queue"], ["#favs"
 }
 
 // Pestañas
-document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => {
+document.querySelectorAll(".tabs button").forEach((b) => b.onclick = (ev) => {
   document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("active", x === b));
   for (const id of ["home", "results", "queue", "favs", "lists"]) $("#" + id).classList.toggle("hidden", id !== b.dataset.tab);
   if (b.dataset.tab === "home") { renderHome(); loadHome(); }
   currentTab = b.dataset.tab; updateQueueBar(); renderArtistCard(); renderYt();
+  document.body.dataset.tab = currentTab;
+  $("main").scrollTop = 0;
+  // «Buscar» sin nada buscado: el cursor va directo al buscador
+  if (ev && ev.isTrusted && currentTab === "results" && !$("#q").value.trim() && !state.results.length && !yt.lists.length && !yt.open) setTimeout(() => $("#q").focus(), 0);
   // Al mirar la cola o los favoritos, se preparan sus canciones
   if (b.dataset.tab === "queue") prefetchMany(state.queue.slice(Math.max(0, state.index), state.index + 6).map((t) => t.id));
   if (b.dataset.tab === "favs") prefetchMany(state.favs.slice(0, 6).map((t) => t.id));
@@ -1690,3 +1698,6 @@ $("#suggest").addEventListener("pointerdown", (e) => {
   const li = e.target.closest("li[data-i]"); if (!li) return;
   chooseSuggest(suggestItems[+li.dataset.i].t);
 });
+
+// Iconos de la barra de menú
+document.querySelectorAll(".bottomnav [data-icon]").forEach((el) => { el.innerHTML = icon(el.dataset.icon); });
