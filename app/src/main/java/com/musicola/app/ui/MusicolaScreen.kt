@@ -193,7 +193,7 @@ fun MusicolaScreen(vm: PlayerViewModel) {
                         )
                     }
                 }
-                if (vm.current != null) MiniPlayer(vm, edge = imeOpen) { showFull = true }
+                if (vm.current != null) MiniPlayer(vm, onAddToList, edge = imeOpen) { showFull = true }
                 // Barra de menú (como Spotify); se esconde mientras se escribe
                 if (!imeOpen) BottomMenu(tab, vm) { i -> tab = i; vm.prefetchTab(i - 1) }
             }
@@ -663,7 +663,7 @@ private fun Hint(text: String) {
 }
 
 @Composable
-private fun MiniPlayer(vm: PlayerViewModel, edge: Boolean = false, onOpen: () -> Unit) {
+private fun MiniPlayer(vm: PlayerViewModel, onAddToList: (Track) -> Unit, edge: Boolean = false, onOpen: () -> Unit) {
     val t = vm.current ?: return
     var dragX by remember { mutableFloatStateOf(0f) }
     Box(
@@ -695,6 +695,10 @@ private fun MiniPlayer(vm: PlayerViewModel, edge: Boolean = false, onOpen: () ->
                 Column(Modifier.weight(1f)) {
                     Text(t.title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(t.artist, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                // Añadir a una lista, al lado del corazón
+                IconButton(onClick = { onAddToList(t) }, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Default.PlaylistAdd, "Añadir a una lista", tint = Muted, modifier = Modifier.size(22.dp))
                 }
                 FavAction(vm, t)
                 Box(Modifier.size(44.dp).clip(CircleShape).clickable { vm.togglePlay() }, contentAlignment = Alignment.Center) {
@@ -742,9 +746,6 @@ private fun FullPlayer(vm: PlayerViewModel, onAddToList: (Track) -> Unit, onClos
                 IconButton(onClick = onClose) { Icon(Icons.Default.KeyboardArrowDown, "Cerrar", Modifier.size(32.dp)) }
                 Text("SONANDO AHORA", color = Muted, fontSize = 12.sp, letterSpacing = 1.sp,
                     textAlign = TextAlign.Center, maxLines = 1, modifier = Modifier.weight(1f))
-                // Añadir a una lista, compartir y la cola, juntos arriba a la derecha
-                IconButton(onClick = { onAddToList(t) }) { Icon(Icons.Default.PlaylistAdd, "Añadir a una lista", tint = Muted) }
-                IconButton(onClick = { shareTrack(context, t) }) { Icon(Icons.Default.Share, "Compartir canción", tint = Muted) }
                 IconButton(onClick = onQueue) { Icon(Icons.Default.QueueMusic, "Ver la cola", tint = Muted) }
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -758,6 +759,8 @@ private fun FullPlayer(vm: PlayerViewModel, onAddToList: (Track) -> Unit, onClos
                     Text(t.title, fontWeight = FontWeight.Bold, fontSize = 22.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(t.artist, color = Muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                // Compartir, al lado del corazón
+                IconButton(onClick = { shareTrack(context, t) }) { Icon(Icons.Default.Share, "Compartir canción", tint = Muted) }
                 FavAction(vm, t)
             }
             Spacer(Modifier.height(12.dp))
