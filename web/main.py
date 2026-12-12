@@ -1914,9 +1914,20 @@ async def diag_listas(q: str = "rock en español", pid: str = ""):
             keys = Counter()
             _walk(j, lambda o: keys.update(k for k in o if k.endswith(("Renderer", "ViewModel"))))
             t, tok = _parse_pl_videos(j)
+            paths = []
+            def find(o, path=""):
+                if isinstance(o, dict):
+                    for k, v in o.items():
+                        if "ontinuation" in k or k == "token":
+                            paths.append(path + "/" + k)
+                        find(v, path + "/" + k)
+                elif isinstance(o, list):
+                    for i, v in enumerate(o[:3] + o[-2:] if len(o) > 5 else o):
+                        find(v, path + "[]")
+            find(j)
             full = await _direct_playlist(pid, 300)
             out["lista"] = {"id": pid, "cabecera": _pl_header(j), "primera_pagina": len(t), "continuacion": bool(tok),
-                            "total": len(full["tracks"]), "primeras": full["tracks"][:3], "tipos": dict(keys.most_common(25))}
+                            "total": len(full["tracks"]), "primeras": full["tracks"][:3], "rutas_continuacion": sorted(set(paths))[:40], "tipos": dict(keys.most_common(25))}
         except Exception as e:
             out["lista"] = {"error": str(e)}
     return out
