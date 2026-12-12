@@ -297,3 +297,7 @@ button svg { width: 24px; height: 24px; fill: currentColor; display: block; }
 .suggest li .del { background: none; border: 0; padding: 2px; cursor: pointer; display: flex; }
 .suggest li .del svg { width: 16px; height: 16px; }
 .suggest .sg-head { font-size: 12px; color: var(--muted); padding: 4px 14px 2px; cursor: default; }
+
+/* Volumen del reproductor completo: todo el ancho de los controles */
+.full-extra .volume { flex: 1; gap: 10px; }
+.full-extra #volume { flex: 1; width: auto; min-width: 0; }
