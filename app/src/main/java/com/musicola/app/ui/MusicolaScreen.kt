@@ -230,7 +230,7 @@ private fun SearchBar(vm: PlayerViewModel, onSearch: () -> Unit) {
             leadingIcon = { Icon(Icons.Default.Search, null) },
             trailingIcon = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (vm.query.isNotEmpty()) IconButton(onClick = { vm.query = "" }) {
+                    if (vm.query.isNotEmpty()) IconButton(onClick = { vm.onQueryChange("") }) {
                         Icon(Icons.Default.Clear, "Borrar")
                     }
                     IconButton(onClick = listen) { Icon(Icons.Default.Mic, "Buscar con la voz", tint = Accent) }

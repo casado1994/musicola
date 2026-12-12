@@ -211,7 +211,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         query = value
         updateSuggestions()
         typingJob?.cancel()
-        if (value.trim().length < 3) return
+        // Buscador vacío (o casi): el mix del artista buscado antes deja de mostrarse
+        if (value.trim().length < 3) { artistCard = null; artistQuery = ""; return }
         typingJob = viewModelScope.launch {
             delay(450)
             search(typing = true)

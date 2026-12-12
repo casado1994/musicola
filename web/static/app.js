@@ -862,6 +862,8 @@ let typingTimer = null;
 $("#q").addEventListener("input", () => {
   clearTimeout(typingTimer);
   const q = $("#q").value.trim();
+  // Buscador vacío (o casi): el mix del artista buscado antes deja de mostrarse
+  if (q.length < 3 && artistMix) { artistMix = null; renderArtistCard(); }
   if (q.length < 3) return;
   typingTimer = setTimeout(() => runSearch(q, { typing: true }), 450);
 });
