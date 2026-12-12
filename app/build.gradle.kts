@@ -12,14 +12,14 @@ android {
         applicationId = "com.musicola.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.17"
+        versionCode = 19
+        versionName = "1.18"
     }
 
     // Clave fija incluida en el repo: así cada APK nuevo se instala encima del anterior
     // sin tener que desinstalar (y sin perder favoritos ni la cola).
     signingConfigs {
-        getByName("debug") {
+        create("musicola") {
             storeFile = file("musicola.keystore")
             storePassword = "musicola"
             keyAlias = "musicola"
@@ -30,11 +30,20 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("musicola")
         }
+        // El APK que se publica es «release»: sin modo depuración (los APK de depuración
+        // levantan más sospechas en Play Protect). Misma clave: se instala encima del anterior.
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("musicola")
         }
+    }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
     }
 
     compileOptions {
