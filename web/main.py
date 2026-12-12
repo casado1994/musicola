@@ -7,6 +7,7 @@ Backend FastAPI:
   GET /                      -> sirve la PWA (carpeta static/)
 """
 import asyncio
+import json
 import os
 import re
 from urllib.parse import parse_qs, urlsplit
@@ -819,6 +820,125 @@ def _playlist_sync(pid: str, limit: int) -> dict:
             "tracks": _dedupe(tracks)}
 
 
+# ---- Inicio: éxitos y novedades de YouTube Music ----
+# Estanterías de YouTube Music (listas de éxitos de España, novedades, listas destacadas…):
+# solo las que son listas reproducibles (VL…/RDCLAK…/OLAK…).
+def _shelf_items(sh: dict) -> list[dict]:
+    items = []
+    for c in sh.get("contents") or sh.get("items") or []:
+        r = (c or {}).get("musicTwoRowItemRenderer") or (c or {}).get("musicResponsiveListItemRenderer")
+        if not isinstance(r, dict):
+            continue
+        pid = ""
+        be = ((r.get("navigationEndpoint") or {}).get("browseEndpoint")) or {}
+        if (be.get("browseId") or "").startswith("VL"):
+            pid = be["browseId"][2:]
+        if not pid:
+            found = []
+            _walk(r, lambda x: found.append(x["watchPlaylistEndpoint"]["playlistId"])
+                  if isinstance(x.get("watchPlaylistEndpoint"), dict) and x["watchPlaylistEndpoint"].get("playlistId") else None)
+            _walk(r, lambda x: found.append(x["watchEndpoint"]["playlistId"])
+                  if isinstance(x.get("watchEndpoint"), dict) and x["watchEndpoint"].get("playlistId")
+                  and not x["watchEndpoint"].get("videoId") else None)
+            pid = found[0] if found else ""
+        if not pid or not PL_RE.match(pid):
+            continue
+        title = _text(r.get("title"))
+        if not title and r.get("flexColumns"):
+            title = _text(((r["flexColumns"][0] or {}).get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text"))
+        sub = _text(r.get("subtitle"))
+        thumbs = []
+        _walk(r.get("thumbnailRenderer") or r.get("thumbnail") or {},
+              lambda x: thumbs.extend(x["thumbnails"]) if isinstance(x.get("thumbnails"), list) else None)
+        items.append({"id": pid, "title": title or "Lista", "sub": sub, "thumb": _thumb_url(thumbs)})
+    seen, out = set(), []
+    for it in items:
+        if it["id"] not in seen:
+            seen.add(it["id"])
+            out.append(it)
+    return out
+
+
+def _shelves(j: dict) -> list[dict]:
+    out = []
+
+    def look(o):
+        sh = o.get("musicCarouselShelfRenderer") or o.get("gridRenderer")
+        if not isinstance(sh, dict):
+            return
+        head = sh.get("header") or {}
+        title = ""
+        for k in ("musicCarouselShelfBasicHeaderRenderer", "gridHeaderRenderer"):
+            if isinstance(head.get(k), dict):
+                title = _text(head[k].get("title"))
+        items = _shelf_items(sh)
+        if len(items) >= 3:
+            out.append({"title": title, "items": items[:15]})
+
+    _walk(j, look)
+    return out
+
+
+_home_cache: dict[str, tuple[float, dict]] = {}
+
+
+async def _music_home() -> dict:
+    hit = _home_cache.get("home")
+    if hit and hit[0] > time.time():
+        return hit[1]
+    shelves = []
+    for bid in ("FEmusic_charts", "FEmusic_new_releases", "FEmusic_moods_and_genres", "FEmusic_home"):
+        try:
+            j = await _innertube("music.youtube.com", "browse", MUSIC_CLIENT, {"browseId": bid})
+            got = _shelves(j)
+            for sh in got:
+                sh["from"] = bid
+            shelves += got
+        except Exception as e:
+            print(f"[musicola] inicio {bid} falló: {e}", flush=True)
+    seen, final = set(), []
+    for sh in shelves:
+        items = [i for i in sh["items"] if i["id"] not in seen]
+        if len(items) < 3:
+            continue
+        seen.update(i["id"] for i in items)
+        final.append({**sh, "items": items})
+    if not final:  # reserva: búsquedas de listas
+        for q, t in (("éxitos españa", "Éxitos en España"), ("novedades música", "Novedades")):
+            try:
+                pls = await _direct_search_playlists(q)
+                if pls:
+                    final.append({"title": t, "from": "busqueda", "items": [
+                        {"id": p["id"], "title": p["title"], "sub": p["author"], "thumb": p["thumb"]} for p in pls[:12]]})
+            except Exception as e:
+                print(f"[musicola] inicio (búsqueda) falló: {e}", flush=True)
+    data = {"shelves": final[:6]}
+    if final:
+        _home_cache["home"] = (time.time() + 3600, data)
+    return data
+
+
+async def _suggest(q: str) -> list[str]:
+    j = await _innertube("music.youtube.com", "music/get_search_suggestions", MUSIC_CLIENT, {"input": q})
+    out = []
+
+    def look(o):
+        r = o.get("searchSuggestionRenderer")
+        if isinstance(r, dict):
+            t = (((r.get("navigationEndpoint") or {}).get("searchEndpoint")) or {}).get("query") or _text(r.get("suggestion"))
+            if t:
+                out.append(t)
+
+    _walk(j, look)
+    seen, res = set(), []
+    for t in out:
+        k = t.strip().lower()
+        if k and k not in seen:
+            seen.add(k)
+            res.append(t.strip())
+    return res[:8]
+
+
 _VIDEO_ERRORS = ("edad", "age", "privad", "private", "no está disponible", "unavailable",
                  "not available", "eliminado", "removed", "copyright", "miembros", "members", "en directo", "live")
 
@@ -1213,6 +1333,46 @@ async def yt_playlist(pid: str, n: int = Query(500, ge=1, le=1000)):
     _pl_cache[pid] = (time.time() + 1800, data)
     _trim(_pl_cache, 50)
     return data
+
+
+@app.get("/api/home")
+async def home():
+    """Éxitos, novedades y listas destacadas de YouTube Music (para la pantalla de Inicio)."""
+    return await _music_home()
+
+
+_suggest_cache: dict[str, tuple[float, list]] = {}
+
+
+@app.get("/api/suggest")
+async def suggest(q: str = Query(..., min_length=1, max_length=100)):
+    """Sugerencias mientras escribes (las de YouTube Music)."""
+    key = q.strip().lower()
+    hit = _suggest_cache.get(key)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    try:
+        res = await _suggest(q)
+    except Exception as e:
+        print(f"[musicola] sugerencias fallaron: {e}", flush=True)
+        return []
+    _suggest_cache[key] = (time.time() + 600, res)
+    _trim(_suggest_cache, 500)
+    return res
+
+
+@app.get("/diag/inicio")
+async def diag_inicio():
+    _home_cache.clear()
+    d = await _music_home()
+    sug = []
+    try:
+        sug = await _suggest("estop")
+    except Exception as e:
+        sug = [f"error: {e}"]
+    return {"estanterias": [{"titulo": s["title"], "de": s.get("from"), "n": len(s["items"]),
+                             "primeras": [i["title"] + " | " + i["id"] for i in s["items"][:3]]} for s in d["shelves"]],
+            "sugerencias_estop": sug}
 
 
 _radio_cache: dict[str, tuple[float, list]] = {}
@@ -1980,9 +2140,64 @@ async def assetlinks():
     return JSONResponse(ASSET_LINKS)
 
 
+def _decode_shared_list(code: str) -> dict | None:
+    """Enlace de lista de Musicola (?list=z…/j…): nombre y canciones, para la vista previa."""
+    import base64
+    import zlib
+    try:
+        raw = base64.urlsafe_b64decode(code[1:] + "=" * (-len(code[1:]) % 4))
+        if code[0] == "z":
+            raw = zlib.decompress(raw, -15)
+        d = json.loads(raw.decode())
+        tracks = [t for t in d.get("t") or [] if isinstance(t, list) and t and ID_RE.match(str(t[0]))]
+        return {"name": str(d.get("n") or "Lista compartida")[:80], "tracks": tracks}
+    except Exception:
+        return None
+
+
+def _og(title: str, desc: str, image: str, url: str) -> str:
+    from html import escape as e
+    return (f'<meta property="og:type" content="music.song">\n'
+            f'  <meta property="og:site_name" content="Musicola">\n'
+            f'  <meta property="og:title" content="{e(title)}">\n'
+            f'  <meta property="og:description" content="{e(desc)}">\n'
+            f'  <meta property="og:image" content="{e(image)}">\n'
+            f'  <meta property="og:image:width" content="480">\n  <meta property="og:image:height" content="360">\n'
+            f'  <meta property="og:url" content="{e(url)}">\n'
+            f'  <meta name="twitter:card" content="summary_large_image">\n'
+            f'  <meta name="description" content="{e(desc)}">\n')
+
+
 @app.get("/")
-async def index():
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+async def index(request: Request, v: str = "", list_: str = Query("", alias="list")):
+    """La web. Con ?v= (canción) o ?list= (lista) lleva la vista previa para WhatsApp, Telegram…"""
+    path = os.path.join(STATIC_DIR, "index.html")
+    og = ""
+    base = str(request.base_url).rstrip("/").replace("http://", "https://")
+    try:
+        if v and ID_RE.match(v):
+            title, channel = "", ""
+            try:
+                t = await asyncio.wait_for(track_info(v), 3)
+                title, channel = t.get("title", ""), t.get("channel", "")
+            except Exception:
+                pass
+            og = _og(title or "Escuchar en Musicola", (f"{channel} · " if channel else "") + "Escúchala en Musicola",
+                     f"https://i.ytimg.com/vi/{v}/hqdefault.jpg", f"{base}/?v={v}")
+        elif list_ and re.match(r"^[zj][\w-]{10,}$", list_):
+            d = _decode_shared_list(list_)
+            if d and d["tracks"]:
+                n = len(d["tracks"])
+                firsts = ", ".join(str(t[1]) for t in d["tracks"][:3] if len(t) > 1)
+                og = _og(f"{d['name']} · {n} {'canción' if n == 1 else 'canciones'}",
+                         (firsts + ("…" if n > 3 else "")) or "Lista de Musicola",
+                         f"https://i.ytimg.com/vi/{d['tracks'][0][0]}/hqdefault.jpg", f"{base}/?list={list_}")
+    except Exception as e:
+        print(f"[musicola] vista previa falló: {e}", flush=True)
+    if not og:
+        return FileResponse(path)
+    html = open(path, encoding="utf-8").read().replace("<title>Musicola</title>", og + "  <title>Musicola</title>", 1)
+    return HTMLResponse(html)
 
 
 @app.get("/sw.js")
