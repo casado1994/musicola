@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
-  <link rel="stylesheet" href="/style.css?v=51">
+  <link rel="stylesheet" href="/style.css?v=52">
 </head>
 <body data-tab="home">
   <header>
@@ -67,33 +67,55 @@
     <p id="status" class="status"></p>
   </main>
 
-  <footer id="player">
-    <div class="now">
-      <img id="np-thumb" alt="">
-      <div class="np-text">
-        <div id="np-title">Nada sonando</div>
-        <div id="np-channel"></div>
+  <!-- Reproductor a pantalla completa (se abre al tocar el mini reproductor) -->
+  <section id="full" class="full" aria-hidden="true" aria-label="Reproductor">
+    <div class="full-inner">
+      <div class="full-top">
+        <button id="full-close" class="icon" title="Cerrar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></button>
+        <div class="full-label">Sonando ahora</div>
+        <button id="full-queue" class="icon" title="Ver la cola"></button>
       </div>
-      <div class="volume">
-        <button id="btn-mute" class="icon small" title="Silenciar (M)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg></button>
-        <input id="volume" type="range" min="0" max="100" step="1" value="100" title="Volumen (↑ / ↓)" aria-label="Volumen">
+      <div class="full-art"><img id="np-thumb" alt=""></div>
+      <div class="now">
+        <div class="np-text">
+          <div id="np-title">Nada sonando</div>
+          <div id="np-channel"></div>
+        </div>
+        <button id="btn-fav" class="icon" title="Favorito"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55l-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z"/></svg></button>
       </div>
-      <button id="btn-addlist" class="icon small" title="Añadir a una lista"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z"/></svg></button>
-      <button id="btn-share" class="icon small" title="Compartir canción"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81 1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9c-1.66 0-3 1.34-3 3s1.34 3 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.16c-.05.21-.08.43-.08.65 0 1.61 1.31 2.92 2.92 2.92 1.61 0 2.92-1.31 2.92-2.92s-1.31-2.92-2.92-2.92z"/></svg></button>
-      <button id="btn-fav" class="icon" title="Favorito"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55l-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z"/></svg></button>
-    </div>
-    <div class="seek">
+      <div class="seek">
       <span id="t-cur">0:00</span>
       <input id="seek" type="range" min="0" max="0" step="1" value="0">
       <span id="t-dur">0:00</span>
     </div>
-    <div class="controls">
+      <div class="controls">
       <button id="btn-shuffle" class="icon small" title="Aleatorio"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg></button>
       <button id="btn-prev" class="icon" title="Anterior"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
       <button id="btn-play" class="icon big" title="Reproducir"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></button>
       <button id="btn-next" class="icon" title="Siguiente"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
       <button id="btn-repeat" class="icon small" title="Repetir"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg></button>
       <button id="btn-radio" class="icon small radio" title="Modo radio: añade canciones parecidas al acabar la cola"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.24 6.15C2.51 6.43 2 7.17 2 8v12c0 1.1.89 2 2 2h16c1.11 0 2-.9 2-2V8c0-1.11-.89-2-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm13-8h-2v-2h-2v2H4V8h16v4z"/></svg></button>
+    </div>
+      <div class="full-extra">
+        <div class="volume">
+        <button id="btn-mute" class="icon small" title="Silenciar (M)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg></button>
+        <input id="volume" type="range" min="0" max="100" step="1" value="100" title="Volumen (↑ / ↓)" aria-label="Volumen">
+      </div>
+        <span class="grow"></span>
+        <button id="btn-addlist" class="icon small" title="Añadir a una lista"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z"/></svg></button>
+        <button id="btn-share" class="icon small" title="Compartir canción"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81 1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9c-1.66 0-3 1.34-3 3s1.34 3 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.16c-.05.21-.08.43-.08.65 0 1.61 1.31 2.92 2.92 2.92 1.61 0 2.92-1.31 2.92-2.92s-1.31-2.92-2.92-2.92z"/></svg></button>
+      </div>
+    </div>
+  </section>
+
+  <footer id="player">
+    <!-- Mini reproductor (como Spotify): al tocarlo se abre el reproductor completo -->
+    <div id="mini" class="mini hidden" role="button" tabindex="0" aria-label="Abrir el reproductor">
+      <img id="mini-thumb" alt="">
+      <div class="mini-text"><div id="mini-title"></div><div id="mini-channel"></div></div>
+      <button id="mini-fav" class="icon small" title="Favorito"></button>
+      <button id="mini-play" class="icon" title="Reproducir / pausa"></button>
+      <div class="mini-prog"><i id="mini-bar"></i></div>
     </div>
     <!-- Barra de menú (como Spotify) -->
     <nav class="tabs bottomnav" aria-label="Menú">
@@ -110,6 +132,6 @@
   <div id="toast" class="toast" role="status"></div>
 
   <audio id="audio" preload="auto"></audio>
-  <script src="/app.js?v=51"></script>
+  <script src="/app.js?v=52"></script>
 </body>
 </html>

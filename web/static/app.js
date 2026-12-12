@@ -116,6 +116,15 @@ function renderAll() {
   if (t) $("#np-thumb").src = t.thumb; else $("#np-thumb").removeAttribute("src");
   $("#btn-fav").innerHTML = icon(t && isFav(t.id) ? "fav" : "favOff");
   $("#btn-fav").classList.toggle("on", !!(t && isFav(t.id)));
+  // Mini reproductor
+  $("#mini").classList.toggle("hidden", !t);
+  if (t) {
+    if ($("#mini-thumb").getAttribute("src") !== t.thumb) $("#mini-thumb").src = t.thumb;
+    $("#mini-title").textContent = t.title;
+    $("#mini-channel").textContent = t.channel;
+    $("#mini-fav").innerHTML = icon(isFav(t.id) ? "fav" : "favOff");
+    $("#mini-fav").classList.toggle("on", isFav(t.id));
+  }
   $("#btn-shuffle").classList.toggle("on", state.shuffle);
   $("#btn-repeat").classList.toggle("on", state.repeat !== "off");
   $("#btn-repeat").innerHTML = icon(state.repeat === "one" ? "repeatOne" : "repeat");
@@ -494,6 +503,7 @@ audio.addEventListener("loadedmetadata", () => {
 audio.addEventListener("timeupdate", () => {
   if (!seeking) $("#seek").value = Math.floor(audio.currentTime);
   $("#t-cur").textContent = fmt(audio.currentTime);
+  $("#mini-bar").style.width = audio.duration ? `${Math.min(100, audio.currentTime / audio.duration * 100)}%` : "0";
   if ("mediaSession" in navigator && audio.duration && navigator.mediaSession.setPositionState) {
     try { navigator.mediaSession.setPositionState({ duration: audio.duration, position: audio.currentTime, playbackRate: audio.playbackRate }); } catch {}
   }
@@ -1713,3 +1723,65 @@ $("#suggest").addEventListener("pointerdown", (e) => {
 
 // Iconos de la barra de menú
 document.querySelectorAll(".bottomnav [data-icon]").forEach((el) => { el.innerHTML = icon(el.dataset.icon); });
+
+// ---------- Mini reproductor y reproductor completo (como Spotify) ----------
+// El botón de play del mini copia siempre al del reproductor completo (icono, cargando…)
+const syncMiniPlay = () => { $("#mini-play").innerHTML = $("#btn-play").innerHTML; };
+new MutationObserver(syncMiniPlay).observe($("#btn-play"), { childList: true, subtree: true });
+syncMiniPlay();
+$("#full-queue").innerHTML = icon("queue");
+
+function openFull() {
+  if (!current() || $("#full").classList.contains("open")) return;
+  $("#full").classList.add("open");
+  $("#full").setAttribute("aria-hidden", "false");
+  try { history.pushState({ full: 1 }, ""); } catch {}
+}
+function closeFull(fromHistory = false) {
+  if (!$("#full").classList.contains("open")) return;
+  $("#full").classList.remove("open");
+  $("#full").style.transform = "";
+  $("#full").setAttribute("aria-hidden", "true");
+  if (!fromHistory && history.state && history.state.full) { try { history.back(); } catch {} }
+}
+// Botón «atrás» del móvil: cierra el reproductor en vez de salir de la web
+window.addEventListener("popstate", () => closeFull(true));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeFull(); });
+
+$("#mini").addEventListener("click", (e) => { if (!e.target.closest("button")) openFull(); });
+$("#mini").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target === $("#mini")) openFull(); });
+$("#mini-play").onclick = (e) => { e.stopPropagation(); togglePlay(); };
+$("#mini-fav").onclick = (e) => { e.stopPropagation(); const t = current(); if (t) toggleFav(t); };
+$("#full-close").onclick = () => closeFull();
+$("#full-queue").onclick = () => { closeFull(); document.querySelector('.tabs button[data-tab="queue"]').click(); };
+
+// Gestos: deslizar el mini a los lados cambia de canción; deslizar hacia abajo el reproductor lo cierra
+(function gestures() {
+  let x0 = null, y0 = null;
+  $("#mini").addEventListener("touchstart", (e) => { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }, { passive: true });
+  $("#mini").addEventListener("touchend", (e) => {
+    if (x0 === null) return;
+    const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0;
+    x0 = null;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) { dx < 0 ? $("#btn-next").click() : $("#btn-prev").click(); }
+    else if (dy < -40 && Math.abs(dy) > Math.abs(dx)) openFull();
+  }, { passive: true });
+
+  const full = $("#full");
+  let sy = null, dy = 0;
+  full.addEventListener("touchstart", (e) => {
+    // Solo desde arriba o la portada (no desde la barra de progreso ni los botones)
+    if (!e.target.closest(".full-top, .full-art") || full.scrollTop > 0) return;
+    sy = e.touches[0].clientY; dy = 0; full.classList.add("dragging");
+  }, { passive: true });
+  full.addEventListener("touchmove", (e) => {
+    if (sy === null) return;
+    dy = Math.max(0, e.touches[0].clientY - sy);
+    full.style.transform = `translateY(${dy}px)`;
+  }, { passive: true });
+  full.addEventListener("touchend", () => {
+    if (sy === null) return;
+    sy = null; full.classList.remove("dragging");
+    if (dy > 120) closeFull(); else full.style.transform = "";
+  });
+})();
