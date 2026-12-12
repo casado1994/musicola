@@ -709,11 +709,13 @@ def _parse_pl_videos(j: dict) -> tuple[list[dict], str | None]:
             dur = next((d for d in (_secs(b.strip()) for b in badges) if d), None)
             tracks.append(_track(lv["contentId"], _text(meta.get("title")), parts[0] if parts else "", dur))
             return
-        c = o.get("continuationItemRenderer")
-        if isinstance(c, dict):
-            # El token puede ir directo o dentro de un commandExecutorCommand: se busca dentro
-            _walk(c, lambda x: token.append(x["continuationCommand"]["token"])
-                  if isinstance(x.get("continuationCommand"), dict) and x["continuationCommand"].get("token") else None)
+        # La página siguiente: un continuationCommand en cualquier parte (YouTube cambia dónde lo pone)
+        cc = o.get("continuationCommand")
+        if isinstance(cc, dict) and cc.get("token"):
+            token.append(cc["token"])
+        nc = o.get("nextContinuationData")
+        if isinstance(nc, dict) and nc.get("continuation"):
+            token.append(nc["continuation"])
 
     _walk(j, item)
     return tracks, (token[-1] if token else None)
@@ -775,7 +777,16 @@ async def _direct_playlist(pid: str, limit: int = 500) -> dict:
         if not more:
             break
         tracks += more
-    return {**head, "tracks": _dedupe(tracks)[:limit]}
+    tracks = _dedupe(tracks)
+    if len(tracks) >= 100 and len(tracks) % 100 == 0 and len(tracks) < limit and not token:
+        # Se quedó justo en una página entera sin «siguiente»: yt-dlp sí sabe seguir
+        try:
+            full = await asyncio.to_thread(_playlist_sync, pid, limit)
+            if len(full["tracks"]) > len(tracks):
+                tracks = full["tracks"]
+        except Exception as e:
+            print(f"[musicola] lista {pid}: yt-dlp para completarla falló: {e}", flush=True)
+    return {**head, "tracks": tracks[:limit]}
 
 
 def _playlists_sync(q: str) -> list[dict]:

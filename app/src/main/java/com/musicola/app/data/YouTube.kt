@@ -74,7 +74,18 @@ object YouTube {
     suspend fun playlist(id: String, limit: Int = 500): DirectYouTube.YtPlaylist = withContext(Dispatchers.IO) {
         val direct = runCatching { DirectYouTube.playlist(id, limit) }
             .onFailure { android.util.Log.w("Musicola", "Lista directa falló: ${it.message}") }.getOrNull()
-        if (direct != null && direct.tracks.isNotEmpty()) return@withContext direct
+        if (direct != null && direct.tracks.isNotEmpty()) {
+            // ¿Se quedó justo en páginas enteras de 100? Puede que haya más: NewPipe sabe seguir
+            val n = direct.tracks.size
+            if (n < 100 || n % 100 != 0 || n >= limit) return@withContext direct
+            val full = runCatching { newPipePlaylist(id, limit) }.getOrNull()
+            return@withContext if (full != null && full.tracks.size > n)
+                direct.copy(tracks = full.tracks) else direct
+        }
+        newPipePlaylist(id, limit, direct?.title.orEmpty())
+    }
+
+    private fun newPipePlaylist(id: String, limit: Int, fallbackTitle: String = ""): DirectYouTube.YtPlaylist {
         val url = "https://www.youtube.com/playlist?list=$id"
         val info = PlaylistInfo.getInfo(service, url)
         val tracks = info.relatedItems.filterIsInstance<StreamInfoItem>().mapNotNull { toTrack(it) }.toMutableList()
@@ -86,7 +97,7 @@ object YouTube {
             tracks += more.items.mapNotNull { toTrack(it) }
             page = if (more.hasNextPage()) more.nextPage else null
         }
-        DirectYouTube.YtPlaylist(id, info.name ?: direct?.title.orEmpty(), info.uploaderName ?: "",
+        return DirectYouTube.YtPlaylist(id, info.name ?: fallbackTitle, info.uploaderName ?: "",
             tracks.distinctBy { it.id }.take(limit))
     }
 

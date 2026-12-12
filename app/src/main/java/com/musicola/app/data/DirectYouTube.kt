@@ -321,9 +321,9 @@ object DirectYouTube {
                 }
                 return@walk
             }
-            o.optJSONObject("continuationItemRenderer")?.let { c ->
-                walk(c) { x -> x.optJSONObject("continuationCommand")?.optString("token")?.takeIf { it.isNotBlank() }?.let { tokens += it } }
-            }
+            // La página siguiente: un continuationCommand en cualquier parte
+            o.optJSONObject("continuationCommand")?.optString("token")?.takeIf { it.isNotBlank() }?.let { tokens += it }
+            o.optJSONObject("nextContinuationData")?.optString("continuation")?.takeIf { it.isNotBlank() }?.let { tokens += it }
         }
         return tracks to tokens.lastOrNull()
     }
