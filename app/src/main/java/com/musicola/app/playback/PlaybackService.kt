@@ -325,7 +325,7 @@ class PlaybackService : MediaLibraryService() {
 
     private suspend fun homeShelves(): List<DirectYouTube.HomeShelf> {
         if (homeShelves.isEmpty() || System.currentTimeMillis() - homeAt > 3_600_000) {
-            val got = withContext(Dispatchers.IO) { runCatching { DirectYouTube.musicHome() }.getOrDefault(emptyList()) }
+            val got = withContext(Dispatchers.IO) { runCatching { DirectYouTube.home() }.getOrDefault(emptyList()) }
             if (got.isNotEmpty()) { homeShelves = got; homeAt = System.currentTimeMillis() }
         }
         return homeShelves

@@ -419,7 +419,32 @@ object DirectYouTube {
         return out
     }
 
-    /** Estanterías de listas de YouTube Music: éxitos de España, novedades, estados de ánimo… */
+    /**
+     * Las estanterías del Inicio: las MISMAS que la web (se piden al servidor de Musicola, /api/home).
+     * Solo si el servidor no responde se piden directamente a YouTube Music desde el móvil.
+     */
+    fun home(): List<HomeShelf> {
+        val shared = runCatching {
+            val req = Request.Builder().url("${PlaylistLink.WEB}/api/home").header("User-Agent", "Musicola-APK").build()
+            http.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) throw IOException("servidor ${r.code}")
+                val arr = JSONObject(r.body?.string() ?: "{}").optJSONArray("shelves") ?: JSONArray()
+                (0 until arr.length()).mapNotNull { i ->
+                    val sh = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val items = sh.optJSONArray("items") ?: return@mapNotNull null
+                    HomeShelf(sh.optString("title"), (0 until items.length()).mapNotNull { k ->
+                        val it = items.optJSONObject(k) ?: return@mapNotNull null
+                        val id = it.optString("id")
+                        if (!PL_RE.matches(id)) null
+                        else YtList(id, it.optString("title").ifBlank { "Lista" }, it.optString("sub"), null, it.optString("thumb"))
+                    }).takeIf { it.items.isNotEmpty() }
+                }
+            }
+        }.onFailure { android.util.Log.w("Musicola", "Inicio del servidor: ${it.message}") }.getOrNull()
+        return if (!shared.isNullOrEmpty()) shared else musicHome()
+    }
+
+    /** Estanterías de listas de YouTube Music pedidas desde el móvil (reserva de [home]). */
     fun musicHome(): List<HomeShelf> {
         val all = mutableListOf<HomeShelf>()
         for (bid in listOf("FEmusic_charts", "FEmusic_moods_and_genres", "FEmusic_home")) {

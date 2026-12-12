@@ -547,7 +547,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (homeLoading || (homeShelves.isNotEmpty() && System.currentTimeMillis() - homeAt < 3_600_000)) return
         homeLoading = true
         viewModelScope.launch {
-            val got = withContext(Dispatchers.IO) { runCatching { DirectYouTube.musicHome() }.getOrDefault(emptyList()) }
+            val got = withContext(Dispatchers.IO) { runCatching { DirectYouTube.home() }.getOrDefault(emptyList()) }
             if (got.isNotEmpty()) { homeShelves = got; homeAt = System.currentTimeMillis() }
             homeLoading = false
         }
