@@ -919,8 +919,8 @@ async def _music_home() -> dict:
     data = {"shelves": final[:6]}
     if final:
         _home_cache["home"] = (time.time() + 3600, data)
-        ids = [i["id"] for sh in data["shelves"] for i in sh["items"]]
-        asyncio.get_running_loop().create_task(_warm_home_lists(ids))
+        # (Sin preparar todas las listas de golpe: tantas peticiones seguidas hacen que YouTube
+        # tome al servidor por un robot y lo bloquee. Se cargan al tocarlas.)
     return data
 
 

@@ -12,8 +12,8 @@ android {
         applicationId = "com.musicola.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 25
-        versionName = "1.23"
+        versionCode = 26
+        versionName = "1.24"
     }
 
     // Clave fija incluida en el repo: así cada APK nuevo se instala encima del anterior

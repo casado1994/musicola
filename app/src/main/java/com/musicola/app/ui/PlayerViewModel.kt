@@ -551,8 +551,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             val got = withContext(Dispatchers.IO) { runCatching { DirectYouTube.home() }.getOrDefault(emptyList()) }
             if (got.isNotEmpty()) { homeShelves = got; homeAt = System.currentTimeMillis() }
             homeLoading = false
-            // Las primeras listas de cada estantería, preparadas por detrás: al pulsar, ya están
-            got.flatMap { it.items.take(4) }.forEach { l -> preloadYtList(l); delay(150) }
+            // (Sin precargar listas: muchas peticiones seguidas hacen que YouTube bloquee al servidor)
         }
     }
     private val noArtist = mutableSetOf<String>()
