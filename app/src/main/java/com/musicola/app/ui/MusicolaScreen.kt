@@ -240,7 +240,7 @@ private fun ArtistMixCard(card: PlayerViewModel.ArtistCard, onPlay: () -> Unit) 
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text("Mix de ${mix.name}", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text((card.count?.let { "$it canciones · " } ?: "") + "orden aleatorio", color = Muted, fontSize = 13.sp)
+            Text(card.count?.let { "$it canciones" } ?: "Sus canciones", color = Muted, fontSize = 13.sp)
         }
         Box(Modifier.size(44.dp).clip(CircleShape).background(Accent), contentAlignment = Alignment.Center) {
             Icon(Icons.Default.PlayArrow, "Reproducir el mix", tint = Color.Black)

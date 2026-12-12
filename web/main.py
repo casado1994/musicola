@@ -933,8 +933,7 @@ async def artist_lookup(q: str = Query(..., min_length=2, max_length=200)):
 @app.get("/api/artist/mix")
 async def artist_mix(id: str = Query(..., pattern=r"^UC[\w-]{10,40}$"), name: str = Query("", max_length=200),
                      n: int = Query(60, ge=5, le=100)):
-    """Las canciones del artista, en un orden aleatorio distinto cada vez."""
-    import random
+    """Las canciones del artista, en el orden de su lista."""
     hit = _mix_tasks.get(id)
     task = hit[1] if hit else _mix_task({"id": id, "name": name, "thumb": ""})
     try:
@@ -942,7 +941,6 @@ async def artist_mix(id: str = Query(..., pattern=r"^UC[\w-]{10,40}$"), name: st
     except Exception as e:
         _mix_tasks.pop(id, None)
         raise HTTPException(502, f"No se pudo preparar el mix: {e}") from e
-    random.shuffle(tracks)
     return {"tracks": tracks[:n]}
 
 

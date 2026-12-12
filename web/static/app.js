@@ -1244,7 +1244,7 @@ $("#pl-paste").onclick = pastePlaylist;
 
 // ---------- Mix de un artista ----------
 // Si lo buscado es un artista, el primer resultado es «Mix de <artista>»: sus canciones en
-// orden aleatorio. El servidor las va preparando nada más encontrar al artista; la web las pide
+// el orden de su lista. El servidor las va preparando nada más encontrar al artista; la web las pide
 // en cuanto se ve la tarjeta, así al tocarla ya están.
 let artistMix = null; // {q, id, artist, thumb, count, tracksP}
 async function findArtist(q) {
@@ -1276,7 +1276,7 @@ function renderArtistCard() {
   const m = artistMix;
   el.innerHTML = `
     <div class="artist-photo">${m.thumb ? `<img src="${esc(m.thumb)}" alt="" referrerpolicy="no-referrer">` : icon("radio")}</div>
-    <div class="meta"><div class="title">Mix de ${esc(m.artist)}</div><div class="sub">${m.count ? `${m.count} canciones · ` : ""}orden aleatorio</div></div>
+    <div class="meta"><div class="title">Mix de ${esc(m.artist)}</div><div class="sub">${m.count ? `${m.count} canciones` : "Sus canciones"}</div></div>
     <button class="artist-play" title="Reproducir el mix">${m.loading ? '<span class="spinner"></span>' : icon("play")}</button>`;
   el.onclick = () => playArtistMix();
 }
@@ -1286,13 +1286,16 @@ async function playArtistMix() {
   m.loading = true; renderArtistCard();
   let tracks = [];
   try {
-    // Cada vez, un orden distinto: si ya se había puesto, se pide otra mezcla
-    tracks = m.played || !m.tracksP ? await mixTracks(m) : await m.tracksP;
+    if (!m.tracksP) m.tracksP = mixTracks(m);
+    tracks = await m.tracksP;
   } catch {}
-  m.loading = false; m.played = true; renderArtistCard();
+  m.loading = false; renderArtistCard();
   if (!tracks.length) return toast(`No se pudo preparar el mix de ${m.artist}`);
+  if (!tracks.length) m.tracksP = null;
   state.radio = false;
+  state.shuffle = false; // el mix suena en orden
   shuffleNext = null;
+  persist(); renderAll();
   state.queue = tracks.map((t) => ({ ...t }));
   playIndex(0);
   toast(`Mix de ${m.artist}: ${tracks.length} canciones`);

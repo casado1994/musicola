@@ -147,7 +147,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun prepareMixOrder(a: DirectYouTube.Artist, tracks: List<Track>) {
         if (tracks.isEmpty() || artistCard?.artist?.id != a.id) return
-        val order = tracks.shuffled()
+        val order = tracks
         mixOrder = order
         order.take(2).forEach { prefetchOne(it) }
     }
@@ -183,17 +183,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }.getOrDefault(emptyList())
             if (list.isEmpty()) { message = "No se pudo preparar el mix de ${a.name}"; return@launch }
             mixTracks = CompletableDeferred(list)
-            startMix(a, list.shuffled())
+            startMix(a, list)
         }
     }
 
     private fun startMix(a: DirectYouTube.Artist, order: List<Track>) {
         if (radio) toggleRadio() // el mix es solo del artista
+        controller?.shuffleModeEnabled = false // y suena en orden
         playList(order, 0)
         message = "Mix de ${a.name}: ${order.size} canciones"
-        // La próxima vez, otro orden, ya preparado (con las canciones ya cargadas: sin volver a YouTube)
-        mixOrder = null
-        prepareMixOrder(a, order)
+        // La próxima vez, igual de rápido (canciones ya cargadas: sin volver a YouTube)
+        mixOrder = order
     }
 
     /** Búsqueda mientras escribes (como Spotify): se lanza al dejar de escribir 0,45 s. */

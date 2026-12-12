@@ -79,7 +79,7 @@ class PlaybackService : MediaLibraryService() {
 
     private fun prepareOrder(id: String, tracks: List<Track>) {
         if (tracks.isEmpty()) return
-        val order = tracks.shuffled()
+        val order = tracks
         mixOrders[id] = order
         scope.launch(AudioCache.dispatcher) { order.take(2).forEach { runCatching { AudioCache.prefetchStart(it.id) } } }
     }
@@ -111,7 +111,7 @@ class PlaybackService : MediaLibraryService() {
         .setMediaMetadata(
             MediaMetadata.Builder()
                 .setTitle("Mix de ${a.name}")
-                .setArtist("Sus canciones en orden aleatorio")
+                .setArtist("Sus canciones")
                 .apply { if (a.thumb.isNotBlank()) setArtworkUri(Uri.parse(a.thumb)) }
                 .setIsBrowsable(false)
                 .setIsPlayable(true)
@@ -123,8 +123,8 @@ class PlaybackService : MediaLibraryService() {
     /** El mix en el orden ya preparado (otro distinto la próxima vez). El mix es solo del artista: sin radio. */
     private fun mixQueue(mix: DirectYouTube.ArtistMix, id: String? = null): List<MediaItem> {
         prefs.edit().putBoolean("radio", false).apply()
-        val order = id?.let { mixOrders.remove(it) } ?: mix.tracks.shuffled()
-        if (id != null) prepareOrder(id, mix.tracks)
+        session?.player?.shuffleModeEnabled = false // el mix suena en orden
+        val order = id?.let { mixOrders[it] } ?: mix.tracks
         return order.map { it.toMediaItem() }
     }
     private var radioBusy = false
