@@ -2260,13 +2260,15 @@ CANDIDATE_CLIENTS = ["tv", "tv_simply", "web_embedded", "web_safari", "ios", "an
 
 
 @app.get("/diag/clientes")
-async def diag_clientes(v: str = "jNQXAC9IVRw", clientes: str = ""):
+async def diag_clientes(v: str = "jNQXAC9IVRw", clientes: str = "", ruta: str = ""):
     """Prueba cada cliente de YouTube por cada salida: cuáles siguen dejando sacar el audio."""
     if not ID_RE.match(v):
         raise HTTPException(400, "id no válido")
     names = [c for c in (clientes.split(",") if clientes else CANDIDATE_CLIENTS) if c]
     routes = [("directa", None)] + ([("warp", WARP_PROXY)] if "warp" in ROUTES and ROUTES["warp"].up else [])
-    sem = asyncio.Semaphore(4)
+    if ruta:
+        routes = [r for r in routes if r[0] == ruta]
+    sem = asyncio.Semaphore(1)  # de una en una: yt-dlp + Deno a la vez agotan la memoria del servidor
 
     async def one(cn, rname, proxy):
         async with sem:
