@@ -167,6 +167,21 @@ WARP_ENABLED = os.environ.get("WARP", "1") != "0" and (
     os.path.exists("/usr/local/bin/wireproxy") or bool(os.environ.get("WARP_PROXY")))
 
 
+# "casa":    salida por tu casa a través de Tailscale (ts.sh): un aparato de tu casa (p. ej. un
+#            Chromecast con Google TV) hace de «exit node». YouTube ve la IP de tu casa, que no
+#            trata como un robot. Se activa poniendo TS_AUTHKEY en las variables del servidor.
+#            Es la salida preferida mientras responde; si no, se usan la directa y WARP.
+CASA_PROXY = os.environ.get("CASA_PROXY") or (
+    "http://127.0.0.1:" + os.environ.get("TS_HTTP_PORT", "1056") if os.environ.get("TS_AUTHKEY") else None)
+
+
+def _route_name(proxy: str | None) -> str:
+    """Nombre de la salida por la que va un proxy."""
+    if not proxy:
+        return "directa"
+    return "casa" if proxy == CASA_PROXY else "warp"
+
+
 class Strategy:
     def __init__(self, name: str, use_cookies: bool, clients: list[str] | None, enabled: bool,
                  proxy: str | None = None):
@@ -184,6 +199,11 @@ class Strategy:
 
 
 STRATEGIES = [
+    # Por tu casa (si está configurada): las primeras
+    *([Strategy("atajo-casa", use_cookies=False, clients=["visionos"], enabled=True, proxy=CASA_PROXY),
+       Strategy("token-casa", use_cookies=False, clients=["mweb"], enabled=POT_ENABLED, proxy=CASA_PROXY),
+       Strategy("normal-casa", use_cookies=False, clients=None, enabled=True, proxy=CASA_PROXY)]
+      if CASA_PROXY else []),
     Strategy("token", use_cookies=False, clients=["mweb"], enabled=POT_ENABLED),
     Strategy("atajo", use_cookies=False, clients=["visionos"], enabled=FAST_CLIENT),
 ]
@@ -212,7 +232,7 @@ def _extract_audio(vid: str, use_cookies: bool, clients: list[str] | None, proxy
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
     return {
-        "via": "warp" if proxy else "directa",
+        "via": _route_name(proxy),
         "url": info["url"],
         "headers": info.get("http_headers") or {},
         "mime": "audio/mp4" if info.get("ext") == "m4a" else f"audio/{info.get('ext', 'webm')}",
@@ -223,9 +243,13 @@ def _resolve_sync(vid: str) -> dict:
     # Primero la vía que funcionó más recientemente (sin perder tiempo en las que fallan).
     # Si la ruta directa está bloqueada por YouTube, se empieza por las que salen por WARP.
     blocked = not ROUTES["directa"].fast.available()
-    warp_up = "warp" in ROUTES and ROUTES["warp"].up
-    for st in sorted(STRATEGIES, key=lambda x: (bool(x.proxy) != blocked, -x.last_ok)):
-        if not st.available() or (st.proxy and not warp_up):
+    def up(st):
+        r = ROUTES.get(_route_name(st.proxy))
+        return r is not None and (r.up or not st.proxy)
+    # La de casa siempre primero (si responde); luego como antes
+    for st in sorted(STRATEGIES, key=lambda x: (_route_name(x.proxy) != "casa",
+                                                bool(x.proxy) != blocked, -x.last_ok)):
+        if not st.available() or not up(st):
             continue
         t0 = time.time()
         try:
@@ -280,7 +304,7 @@ class Route:
         self.api: httpx.AsyncClient | None = None  # peticiones a YouTube (innertube)
         self.dl: httpx.AsyncClient | None = None   # descarga del audio
         self.visitor = {"data": None, "exp": 0.0}  # cada ruta tiene su identificador de visitante
-        self.fast = Strategy("rapida" if not proxy else "rapida-warp", False, None, FAST_DIRECT, proxy)
+        self.fast = Strategy("rapida" if not proxy else f"rapida-{name}", False, None, FAST_DIRECT, proxy)
         self.up = proxy is None  # WARP: lo confirma _warp_monitor
         self.ip = ""
         self.blocks = 0          # bloqueos "no eres un bot" seguidos (alarga la pausa)
@@ -288,7 +312,10 @@ class Route:
         self.rejected: list[float] = []  # descargas a mitad de canción que YouTube rechazó por esta ruta
 
 
-ROUTES: dict[str, Route] = {"directa": Route("directa", None)}
+ROUTES: dict[str, Route] = {}
+if CASA_PROXY:  # la primera: es la preferida mientras responde
+    ROUTES["casa"] = Route("casa", CASA_PROXY)
+ROUTES["directa"] = Route("directa", None)
 if WARP_ENABLED:
     ROUTES["warp"] = Route("warp", WARP_PROXY)
 DIRECT = ROUTES["directa"].fast
@@ -386,7 +413,7 @@ async def _innertube(host: str, endpoint: str, client: dict, body: dict) -> dict
     # más en tomarla por un robot (lo que más importa de ella es el audio).
     routes = list(ROUTES.values())
     if endpoint != "player":
-        routes.sort(key=lambda r: 0 if r.proxy else 1)
+        routes.sort(key=lambda r: {"casa": 0, "warp": 1}.get(r.name, 2))
     for route in routes:
         if not route.up or route.api is None:
             continue
@@ -1069,7 +1096,7 @@ async def _resolve_any(vid: str, avoid: str | None = None) -> dict:
                 st.failures = 0
                 print(f"[musicola] '{st.name}' bloqueada por YouTube: en pausa "
                       f"{int((st.paused_until - time.time()) / 60)} min", flush=True)
-                if route.proxy:
+                if route.name == "warp":
                     _warp_rotate(route)
             elif st.failures >= 3:
                 st.paused_until = time.time() + 30 * 60
@@ -1144,6 +1171,8 @@ async def lifespan(app: FastAPI):
     tasks = [asyncio.create_task(_warm_up()), asyncio.create_task(_prefetch_worker())]
     if "warp" in ROUTES:
         tasks.append(asyncio.create_task(_warp_monitor()))
+    if "casa" in ROUTES:
+        tasks.append(asyncio.create_task(_casa_monitor()))
     if KEEP_ALIVE_URL:
         tasks.append(asyncio.create_task(_keep_alive(app.state.http)))
     yield
@@ -1152,6 +1181,25 @@ async def lifespan(app: FastAPI):
     for route in ROUTES.values():
         await route.api.aclose()
         await route.dl.aclose()
+
+
+async def _casa_monitor():
+    """Comprueba la salida por tu casa (cada minuto; cada 15 s mientras no responda)."""
+    route = ROUTES["casa"]
+    await asyncio.sleep(5)
+    while True:
+        ok, ip = False, ""
+        try:
+            resp = await route.api.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=10)
+            ok = resp.status_code == 200
+            m = re.search(r"^ip=(\S+)", resp.text, re.M)
+            ip = m.group(1) if m else ""
+        except Exception:
+            pass
+        if ok != route.up or (ok and ip != route.ip):
+            print(f"[musicola] CASA: {'conectada, IP ' + ip if ok else 'sin conexión (¿aparato apagado?)'}", flush=True)
+        route.up, route.ip = ok, ip if ok else route.ip
+        await asyncio.sleep(60 if ok else 15)
 
 
 async def _warp_monitor():
@@ -2159,6 +2207,8 @@ async def healthz(request: Request):
         },
         "ultimos_errores": {st.name: st.last_error
                             for st in [*(r.fast for r in ROUTES.values()), *STRATEGIES, FALLBACK] if st.last_error},
+        "casa": ("no configurada" if "casa" not in ROUTES else
+                 f"conectada (IP {ROUTES['casa'].ip})" if ROUTES["casa"].up else "sin conexión"),
         "warp": ("desactivado" if "warp" not in ROUTES else
                  f"conectado (IP {ROUTES['warp'].ip})" if ROUTES["warp"].up else "sin conexión"),
         "precargas_pendientes": len(_pending),

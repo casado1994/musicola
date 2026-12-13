@@ -33,8 +33,16 @@ RUN set -e; a="${TARGETARCH:-amd64}"; \
     chmod +x /usr/local/bin/wgcf /usr/local/bin/wireproxy; \
     wgcf --help >/dev/null; wireproxy --version
 
+# Tailscale (salida por tu casa, ver ts.sh): binarios oficiales, la última versión estable
+RUN set -e; a="${TARGETARCH:-amd64}"; \
+    v=$(python -c "import json, urllib.request as u; print(json.load(u.urlopen('https://pkgs.tailscale.com/stable/?mode=json'))['TarballsVersion'])"); \
+    python -c "import sys, urllib.request as u; u.urlretrieve(sys.argv[1], '/tmp/ts.tgz')" \
+        "https://pkgs.tailscale.com/stable/tailscale_${v}_$a.tgz"; \
+    tar -xzf /tmp/ts.tgz -C /tmp; cp /tmp/tailscale_${v}_$a/tailscale /tmp/tailscale_${v}_$a/tailscaled /usr/local/bin/; \
+    rm -rf /tmp/ts.tgz /tmp/tailscale_*; tailscale version
+
 COPY . .
-RUN chmod +x start.sh warp.sh
+RUN chmod +x start.sh warp.sh ts.sh
 
 # Menos memoria: limita el montón de JavaScript de Deno y la fragmentación de Python
 ENV DENO_V8_FLAGS=--max-old-space-size=192 \
