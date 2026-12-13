@@ -2254,6 +2254,42 @@ async def diag_listas(q: str = "rock en español", pid: str = ""):
     return out
 
 
+# Clientes de YouTube que se pueden probar con yt-dlp (los de TV y el incrustado cifran las URLs:
+# yt-dlp las descifra con Deno)
+CANDIDATE_CLIENTS = ["tv", "tv_simply", "web_embedded", "web_safari", "ios", "android_vr", "mweb", "web", "web_music", "visionos"]
+
+
+@app.get("/diag/clientes")
+async def diag_clientes(v: str = "jNQXAC9IVRw", clientes: str = ""):
+    """Prueba cada cliente de YouTube por cada salida: cuáles siguen dejando sacar el audio."""
+    if not ID_RE.match(v):
+        raise HTTPException(400, "id no válido")
+    names = [c for c in (clientes.split(",") if clientes else CANDIDATE_CLIENTS) if c]
+    routes = [("directa", None)] + ([("warp", WARP_PROXY)] if "warp" in ROUTES and ROUTES["warp"].up else [])
+    sem = asyncio.Semaphore(4)
+
+    async def one(cn, rname, proxy):
+        async with sem:
+            t0 = time.time()
+            try:
+                d = await asyncio.wait_for(asyncio.to_thread(_extract_audio, v, False, [cn], proxy), 40)
+                # ¿Deja descargar de verdad? (un trozo pequeño, por la misma salida)
+                route = ROUTES[rname]
+                ok_dl = "?"
+                try:
+                    r = await route.dl.get(d["url"], headers={**d["headers"], "Range": "bytes=0-65535"}, timeout=15)
+                    ok_dl = r.status_code
+                except Exception as e:
+                    ok_dl = f"error {e}"[:60]
+                return f"{cn}@{rname}", {"ok": True, "s": round(time.time() - t0, 1), "descarga": ok_dl}
+            except Exception as e:
+                return f"{cn}@{rname}", {"ok": False, "s": round(time.time() - t0, 1),
+                                         "error": str(e).splitlines()[0][:110]}
+    res = await asyncio.gather(*(one(cn, rn, px) for cn in names for rn, px in routes))
+    return {"video": v, "funcionan": [k for k, r in res if r["ok"] and r.get("descarga") in (200, 206)],
+            "detalle": dict(res)}
+
+
 @app.get("/diag/continuar")
 async def diag_continuar(v: str = "kJQP7kiw5Fk"):
     """Lo mismo que hace el navegador al empezar una canción: pedir la URL, bajar el principio y
