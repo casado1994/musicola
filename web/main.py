@@ -2305,7 +2305,7 @@ async def diag_listas(q: str = "rock en español", pid: str = ""):
 
 
 @app.get("/diag/continuar")
-async def diag_continuar(v: str = "kJQP7kiw5Fk"):
+async def diag_continuar(v: str = "kJQP7kiw5Fk", extra: bool = False):
     """Lo mismo que hace el navegador al empezar una canción: pedir la URL, bajar el principio y
     luego seguir desde el medio MB. Dice por qué vía y qué responde YouTube."""
     if not ID_RE.match(v):
@@ -2319,7 +2319,13 @@ async def diag_continuar(v: str = "kJQP7kiw5Fk"):
                         "clen": (q.get("clen") or [None])[0], "ip_en_url": (q.get("ip") or [None])[0],
                         "token": "sí" if q.get("pot") else "no"}}
     route = ROUTES.get(info.get("via") or "directa") or ROUTES["directa"]
-    for name, rng in (("principio", "bytes=0-262143"), ("continuacion", "bytes=524288-786431"), ("hasta_el_final", "bytes=524288-")):
+    clen = int((q.get("clen") or ["0"])[0] or 0)
+    pruebas = [("principio", "bytes=0-262143"), ("continuacion", "bytes=524288-786431"), ("hasta_el_final", "bytes=524288-")]
+    if extra:
+        pruebas += [("desde_0_sin_fin", "bytes=0-"), ("repite_continuacion", "bytes=524288-786431"),
+                    ("hasta_el_final_con_fin", f"bytes=524288-{clen - 1}" if clen else "bytes=524288-"),
+                    ("trozo_grande", "bytes=1048576-3145727")]
+    for name, rng in pruebas:
         t0 = time.time()
         try:
             async with route.dl.stream("GET", info["url"], headers={**info["headers"], "Range": rng}) as r:
