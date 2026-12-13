@@ -1,3 +1,4 @@
+# reinicio: 2026-12-13 03:45 (cambio de IP)
 """
 Musicola - reproductor personal de música de YouTube sin anuncios.
 
