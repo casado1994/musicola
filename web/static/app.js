@@ -7,6 +7,10 @@ const SHARED_ID = new URLSearchParams(location.search).get("v"); // enlace compa
 const urlToken = new URLSearchParams(location.search).get("t");
 if (urlToken) { localStorage.setItem("token", urlToken); history.replaceState(null, "", "/"); }
 const TOKEN = localStorage.getItem("token") || "";
+// Extensión de Chrome: la misma interfaz, pero el audio se pide a YouTube desde el navegador
+// (con tu conexión: sin bloqueos del servidor). ext.js define MUSICOLA_EXT antes de cargar esto.
+const EXT = window.MUSICOLA_EXT || null;
+const SITE = EXT ? EXT.server : location.origin; // dirección de los enlaces que se comparten
 const withToken = (u) => TOKEN ? u + (u.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(TOKEN) : u;
 
 // ---------- Iconos (SVG propios: se ven igual en todos los dispositivos) ----------
@@ -343,6 +347,7 @@ function playIndex(i, autoplay = true) {
   if (i < 0 || i >= state.queue.length) return;
   state.index = i;
   const t = current();
+  if (EXT) return extPlay(t, autoplay);
   if (autoplay) diagStart(t);
   // Al restaurar la última canción no se descarga nada hasta pulsar play
   audio.preload = autoplay ? "auto" : "none";
@@ -520,6 +525,9 @@ let lastPos = 0;
 audio.addEventListener("timeupdate", () => { if (audio.currentTime > 0) lastPos = audio.currentTime; });
 audio.addEventListener("loadstart", () => { lastPos = 0; });
 audio.addEventListener("error", async () => {
+  // Extensión: si falla el audio pedido desde el navegador, se pide uno nuevo y, si vuelve a
+  // fallar, se usa el del servidor
+  if (EXT && extOnError()) return;
   if (mse) { mseFail(mse, "error del reproductor"); return; } // reintenta con el método anterior
   setLoading(false);
   const t = current();
@@ -762,7 +770,7 @@ function youtubeId(text) {
 }
 async function shareTrack(t) {
   if (!t) return;
-  const url = `${location.origin}/?v=${t.id}`;
+  const url = `${SITE}/?v=${t.id}`;
   const text = `${t.title}${t.channel ? " – " + t.channel : ""}`;
   return shareLink({ title: t.title, text, url, label: "Compartir canción" });
 }
@@ -1015,7 +1023,7 @@ setStatus("");
 // Lista compartida (#list=…): se abre al cargar (se define al final del archivo)
 setTimeout(() => openSharedPlaylistFromHash(), 0);
 
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+if ("serviceWorker" in navigator && !EXT) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
 // ---------- Listas de reproducción ----------
 // Se guardan en este navegador (localStorage), como los favoritos.
@@ -1208,7 +1216,7 @@ async function sharePlaylist(pl) {
   if (!pl) return;
   if (!pl.tracks.length) return toast("La lista está vacía");
   // ?list= (no #list=): así WhatsApp, Telegram… ven la lista y muestran portada y nombre
-  const url = `${location.origin}/?list=${await encodePlaylist(pl)}`;
+  const url = `${SITE}/?list=${await encodePlaylist(pl)}`;
   const text = `Lista «${pl.name}» · ${nCanciones(pl.tracks.length)}`;
   return shareLink({ title: pl.name, text, url, label: "Compartir lista" });
 }
@@ -1252,7 +1260,7 @@ async function openSharedPlaylistCode(text) {
       <button class="text-btn accent" data-sh="save">Guardar lista</button>
     </div>`);
   prefetchMany(shared.tracks.slice(0, 3).map((t) => t.id));
-  const link = `${location.origin}/?list=${m[1]}`;
+  const link = `${SITE}/?list=${m[1]}`;
   $("#sheet-body").onclick = async (e) => {
     const c = e.target.closest("[data-copylink]");
     if (c) {
@@ -1785,3 +1793,39 @@ $("#full-queue").onclick = () => { closeFull(); document.querySelector('.tabs bu
     if (dy > 120) closeFull(); else full.style.transform = "";
   });
 })();
+
+// ---------- Extensión de Chrome: reproducción desde el navegador ----------
+const extTries = new Map(); // id → intentos (0: desde el navegador, 1: otra vez, 2: servidor)
+function extServerUrl(id) { return EXT.server + withToken(`/api/stream/${id}`); }
+function extPlay(t, autoplay, at = 0, retry = false) {
+  audio.preload = autoplay ? "auto" : "none";
+  audio.pause();
+  audio.removeAttribute("src");
+  if (autoplay) {
+    if (!retry) extTries.set(t.id, 0);
+    setLoading(true);
+    const myId = t.id;
+    const start = (url) => {
+      if (!current() || current().id !== myId) return; // ya se cambió de canción
+      audio.src = url;
+      if (at > 1) audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = at; } catch {} }, { once: true });
+      audio.play().catch((e) => { if (e && e.name === "NotAllowedError") setLoading(false); });
+    };
+    (extTries.get(myId) >= 2 ? Promise.reject(new Error("servidor")) : EXT.audioUrl(myId))
+      .then(start)
+      .catch((e) => { console.warn("[musicola] audio desde el navegador falló, uso el servidor:", e && e.message); extTries.set(myId, 2); start(extServerUrl(myId)); });
+  }
+  updateMediaSession(t);
+  persist(); renderAll();
+}
+function extOnError() {
+  const t = current();
+  if (!t || !audio.getAttribute("src")) return false;
+  const n = extTries.get(t.id) || 0;
+  if (n >= 2) return false; // ya era el servidor: el aviso normal
+  const at = audio.currentTime || 0;
+  extTries.set(t.id, n + 1);
+  EXT.invalidate(t.id);
+  setTimeout(() => { if (current() && current().id === t.id) extPlay(t, true, at, true); }, 300);
+  return true;
+}

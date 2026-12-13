@@ -200,25 +200,3 @@ const YT = (() => {
     lastError: (id) => lastError.get(id),
   };
 })();
-
-// La interfaz (app.js) es la misma que la de la web y llama a /api/...:
-// aquí se responden esas llamadas localmente, sin servidor.
-window.fetch = ((realFetch) => async (input, init) => {
-  const url = typeof input === "string" ? input : input.url;
-  if (!url.startsWith("/api/")) return realFetch(input, init);
-  const u = new URL(url, location.origin);
-  const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
-  let m;
-  try {
-    if (u.pathname === "/api/search") return json(await YT.search(u.searchParams.get("q") || ""));
-    if ((m = u.pathname.match(/^\/api\/radio\/([\w-]{11})$/))) return json(await YT.radio(m[1], +(u.searchParams.get("n") || 25)));
-    if ((m = u.pathname.match(/^\/api\/prefetch\/([\w-]{11})$/))) { YT.streamUrl(m[1]).catch(() => {}); return json({ ok: true }); }
-    if ((m = u.pathname.match(/^\/api\/stream\/([\w-]{11})$/))) {
-      try { await YT.streamUrl(m[1]); return json({ ok: true }); }
-      catch (e) { return json({ detail: e.message }, 502); }
-    }
-    return json({ detail: "No encontrado" }, 404);
-  } catch (e) {
-    return json({ detail: e.message }, 502);
-  }
-})(window.fetch.bind(window));
