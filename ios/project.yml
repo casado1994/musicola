@@ -1,5 +1,6 @@
 name: Musicola
 options:
+  developmentLanguage: es
   bundleIdPrefix: com.musicola
   deploymentTarget:
     iOS: "17.0"
@@ -24,6 +25,8 @@ targets:
       path: Musicola/Info.plist
       properties:
         CFBundleDisplayName: Musicola
+        CFBundleDevelopmentRegion: es
+        CFBundleLocalizations: [es]
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen:

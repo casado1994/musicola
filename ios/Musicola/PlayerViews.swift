@@ -103,8 +103,11 @@ struct FullPlayerView: View {
     }
 
     private func art(_ t: Track) -> some View {
-        AsyncImage(url: t.bigThumbURL) { img in img.resizable().scaledToFill() } placeholder: { panel }
+        Color.clear
             .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                AsyncImage(url: t.bigThumbURL) { img in img.resizable().scaledToFill() } placeholder: { panel }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .shadow(color: .black.opacity(0.5), radius: 20, y: 12)
             .padding(.vertical, 12)
