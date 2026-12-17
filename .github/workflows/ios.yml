@@ -1,0 +1,84 @@
+name: Compilar app iOS
+
+on:
+  push:
+    branches: [main]
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # para publicar el .ipa en Releases
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Herramientas
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+
+      - name: Generar el proyecto de Xcode
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Compilar el .ipa (sin firmar, para SideStore / Sideloadly)
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild -project Musicola.xcodeproj -scheme Musicola -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="1.0.${{ github.run_number }}" CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            build | xcbeautify
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Musicola.app Payload/
+          zip -qry ../Musicola.ipa Payload
+          ls -la ../Musicola.ipa
+
+      - name: Capturas en el simulador
+        working-directory: ios
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          xcodebuild -project Musicola.xcodeproj -scheme Musicola -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath simbuild \
+            CODE_SIGNING_ALLOWED=NO build | xcbeautify
+          UDID=$(xcrun simctl create shots com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro)
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" simbuild/Build/Products/Debug-iphonesimulator/Musicola.app
+          mkdir -p shots
+          shot() { name=$1; shift
+            xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios "$@"
+            sleep 12
+            xcrun simctl io "$UDID" screenshot "shots/$name.png"; }
+          shot 1-inicio -demo
+          shot 2-buscar -demo -tab search -q estopa
+          shot 3-reproductor -demo -full
+          shot 4-cola -demo -tab queue
+          shot 5-listas -demo -tab lists
+          shot 6-favoritos -demo -tab favs
+          xcrun simctl spawn "$UDID" log show --last 3m --predicate 'process == "Musicola"' --style compact | grep -i "musicola\]" | tail -40 || true
+
+      - name: Subir capturas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capturas-ios
+          path: ios/shots/*.png
+          if-no-files-found: ignore
+
+      - name: Publicar el .ipa en Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-${{ github.run_number }}
+          name: Musicola iOS ${{ github.run_number }}
+          make_latest: false
+          prerelease: true
+          files: Musicola.ipa
+          body: |
+            `Musicola.ipa` sin firmar: instálalo con SideStore o Sideloadly (con tu Apple ID).
+            CarPlay: aparece en «Reproduciendo». El menú propio de CarPlay solo funciona con el permiso de Apple.

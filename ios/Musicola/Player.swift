@@ -1,0 +1,497 @@
+import AVFoundation
+import Combine
+import MediaPlayer
+import UIKit
+
+/// Todo el estado de Musicola: cola, reproducción, favoritos, listas e historial.
+@MainActor
+final class Player: ObservableObject {
+    static let shared = Player()
+
+    // Cola y reproducción
+    @Published var queue: [Track] = [] { didSet { scheduleSave() } }
+    @Published var index: Int = 0 { didSet { scheduleSave() } }
+    @Published var isPlaying = false
+    @Published var isLoading = false
+    @Published var position: Double = 0
+    @Published var duration: Double = 0
+    @Published var shuffle = false { didSet { scheduleSave() } }
+    @Published var repeatMode = 0 { didSet { scheduleSave() } } // 0 no, 1 toda la cola, 2 la canción
+    @Published var radio = true { didSet { scheduleSave() } }
+
+    // Biblioteca
+    @Published var favs: [Track] = [] { didSet { scheduleSave() } }
+    @Published var playlists: [Playlist] = [] { didSet { scheduleSave() } }
+    @Published var searches: [String] = [] { didSet { scheduleSave() } }
+    @Published var artistInfo: [String: ArtistInfo] = [:] { didSet { scheduleSave() } }
+    struct ArtistStat: Codable { var name: String; var n: Int; var last: Date; var thumb: String? }
+    @Published var artistStats: [String: ArtistStat] = [:] { didSet { scheduleSave() } }
+
+    // Avisos breves en pantalla
+    @Published var toast: String?
+
+    var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
+
+    private let player = AVPlayer()
+    private var timeObserver: Any?
+    private var itemObservers: [NSKeyValueObservation] = []
+    private var endObserver: NSObjectProtocol?
+    private var loadToken = UUID()
+    private var triedServer = Set<String>()
+    private var played: [String] = []
+    private var radioLoading = false
+    private var saveTask: Task<Void, Never>?
+    private var restoring = true
+
+    private init() {
+        load()
+        restoring = false
+        player.automaticallyWaitsToMinimizeStalling = true
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.position = t.seconds.isFinite ? t.seconds : 0
+                if let d = self.player.currentItem?.duration.seconds, d.isFinite, d > 0 { self.duration = d }
+            }
+        }
+        setupSession()
+        setupRemote()
+    }
+
+    // MARK: - Sesión de audio, pantalla de bloqueo y CarPlay «Reproduciendo»
+
+    private func setupSession() {
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playback, mode: .default, policy: .longFormAudio)
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            guard let info = n.userInfo, let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            MainActor.assumeIsolated {
+                if type == .ended, let o = info[AVAudioSessionInterruptionOptionKey] as? UInt,
+                   AVAudioSession.InterruptionOptions(rawValue: o).contains(.shouldResume) {
+                    self?.player.play()
+                }
+            }
+        }
+    }
+
+    private func setupRemote() {
+        let c = MPRemoteCommandCenter.shared()
+        // Los mandos (pantalla de bloqueo, auriculares, CarPlay) llegan por el hilo principal
+        c.playCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.play() }; return .success }
+        c.pauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.pause() }; return .success }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.togglePlay() }; return .success }
+        c.nextTrackCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.next() }; return .success }
+        c.previousTrackCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.previous() }; return .success }
+        c.changePlaybackPositionCommand.addTarget { [weak self] e in
+            if let e = e as? MPChangePlaybackPositionCommandEvent {
+                let t = e.positionTime
+                MainActor.assumeIsolated { self?.seek(t) }
+            }
+            return .success
+        }
+        c.likeCommand.isEnabled = true
+        c.likeCommand.localizedTitle = "Favorita"
+        c.likeCommand.addTarget { [weak self] _ in
+            MainActor.assumeIsolated { if let t = self?.current { self?.toggleFav(t) } }
+            return .success
+        }
+    }
+
+    private var artworkFor: String?
+    private var artwork: MPMediaItemArtwork?
+
+    func updateNowPlaying() {
+        guard let t = current else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: t.title,
+            MPMediaItemPropertyArtist: t.channel,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+        ]
+        let d = duration > 0 ? duration : (t.duration ?? 0)
+        if d > 0 { info[MPMediaItemPropertyPlaybackDuration] = d }
+        if artworkFor == t.id, let a = artwork { info[MPMediaItemPropertyArtwork] = a }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+        if artworkFor != t.id, let url = t.bigThumbURL {
+            artworkFor = t.id
+            artwork = nil
+            Task {
+                guard let (data, _) = try? await API.session.data(from: url), let img = UIImage(data: data) else { return }
+                let square = Self.squared(img)
+                await MainActor.run {
+                    guard self.current?.id == t.id else { return }
+                    self.artwork = MPMediaItemArtwork(boundsSize: square.size) { _ in square }
+                    self.updateNowPlaying()
+                }
+            }
+        }
+    }
+
+    /// Las portadas de YouTube son 4:3 con franjas: se recorta el centro cuadrado
+    nonisolated static func squared(_ img: UIImage) -> UIImage {
+        let s = min(img.size.width, img.size.height * 0.75)
+        let rect = CGRect(x: (img.size.width - s) / 2, y: (img.size.height - s) / 2, width: s, height: s)
+        guard let cg = img.cgImage?.cropping(to: CGRect(x: rect.minX * img.scale, y: rect.minY * img.scale,
+                                                         width: rect.width * img.scale, height: rect.height * img.scale)) else { return img }
+        return UIImage(cgImage: cg, scale: img.scale, orientation: img.imageOrientation)
+    }
+
+    // MARK: - Reproducción
+
+    func play(_ tracks: [Track], at i: Int = 0, shuffled: Bool = false) {
+        guard !tracks.isEmpty else { return }
+        var list = tracks
+        var start = i
+        if shuffled { list.shuffle(); start = 0 }
+        queue = list
+        playIndex(start)
+    }
+
+    /// Tocar una canción suelta (resultado de búsqueda): suena ya y, con la radio, le siguen parecidas
+    func playNow(_ t: Track) {
+        queue = [t]
+        playIndex(0)
+    }
+
+    func playIndex(_ i: Int, autoplay: Bool = true) {
+        guard queue.indices.contains(i) else { return }
+        index = i
+        let t = queue[i]
+        position = 0
+        duration = t.duration ?? 0
+        if autoplay {
+            noteListen(t)
+            load(t, autoplay: true)
+        } else {
+            player.replaceCurrentItem(with: nil)
+        }
+        updateNowPlaying()
+        extendRadioIfNeeded()
+        prefetchNext()
+    }
+
+    private func load(_ t: Track, autoplay: Bool, at: Double = 0, useServer: Bool = false) {
+        let token = UUID()
+        loadToken = token
+        isLoading = true
+        player.pause()
+        Task {
+            var url: URL
+            var headers: [String: String] = [:]
+            if useServer || triedServer.contains(t.id) {
+                url = API.serverStream(t.id)
+            } else {
+                do {
+                    let r = try await Resolver.shared.resolve(t.id)
+                    url = r.url
+                    headers["User-Agent"] = r.userAgent
+                } catch {
+                    print("[musicola] audio desde el iPhone falló (\(error.localizedDescription)); uso el servidor")
+                    triedServer.insert(t.id)
+                    url = API.serverStream(t.id)
+                }
+            }
+            guard token == loadToken else { return }
+            let asset = AVURLAsset(url: url, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            let item = AVPlayerItem(asset: asset)
+            item.preferredForwardBufferDuration = 20
+            observe(item, track: t, at: at)
+            player.replaceCurrentItem(with: item)
+            if at > 1 { await player.seek(to: CMTime(seconds: at, preferredTimescale: 600)) }
+            if autoplay { player.play(); isPlaying = true }
+            updateNowPlaying()
+        }
+    }
+
+    private func observe(_ item: AVPlayerItem, track t: Track, at: Double) {
+        itemObservers.removeAll()
+        if let e = endObserver { NotificationCenter.default.removeObserver(e) }
+        itemObservers.append(item.observe(\.status) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item else { return }
+                if item.status == .failed {
+                    // Falla el audio: se intenta otra vez desde el iPhone y luego el del servidor
+                    let pos = self.position
+                    if !self.triedServer.contains(t.id) {
+                        await Resolver.shared.invalidate(t.id)
+                        self.triedServer.insert(t.id)
+                        self.load(t, autoplay: true, at: pos, useServer: true)
+                    } else {
+                        self.isLoading = false
+                        self.toast = "No se pudo reproducir «\(t.title)»"
+                        self.next()
+                    }
+                }
+            }
+        })
+        itemObservers.append(player.observe(\.timeControlStatus) { [weak self] p, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isLoading = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                let playing = p.timeControlStatus != .paused
+                if playing != self.isPlaying { self.isPlaying = playing; self.updateNowPlaying() }
+            }
+        })
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.trackEnded() }
+        }
+    }
+
+    private func trackEnded() {
+        if repeatMode == 2 {
+            seek(0); player.play(); return
+        }
+        next(auto: true)
+    }
+
+    func play() {
+        if player.currentItem == nil, let t = current { load(t, autoplay: true, at: position); return }
+        player.play(); isPlaying = true; updateNowPlaying()
+    }
+    func pause() { player.pause(); isPlaying = false; updateNowPlaying() }
+    func togglePlay() { isPlaying ? pause() : play() }
+
+    func seek(_ s: Double) {
+        position = s
+        player.seek(to: CMTime(seconds: s, preferredTimescale: 600)) { [weak self] _ in
+            Task { @MainActor in self?.updateNowPlaying() }
+        }
+    }
+
+    func next(auto: Bool = false) {
+        guard !queue.isEmpty else { return }
+        if shuffle && queue.count > 1 {
+            let recent = Set(played.suffix(15))
+            let candidates = queue.indices.filter { $0 != index && !recent.contains(queue[$0].id) }
+            let pick = candidates.randomElement() ?? queue.indices.filter { $0 != index }.randomElement() ?? 0
+            playIndex(pick); return
+        }
+        if index + 1 < queue.count { playIndex(index + 1); return }
+        if repeatMode == 1 { playIndex(0); return }
+        if radio {
+            Task {
+                await extendRadio()
+                if index + 1 < queue.count { playIndex(index + 1) } else if auto { pause() }
+            }
+            return
+        }
+        if auto { pause(); seek(0) }
+    }
+
+    func previous() {
+        if position > 3 { seek(0); return }
+        if index > 0 { playIndex(index - 1) } else { seek(0) }
+    }
+
+    // MARK: - Radio (canciones parecidas cuando se acaba la cola)
+
+    private func extendRadioIfNeeded() {
+        guard radio, index >= queue.count - 2 else { return }
+        Task { await extendRadio() }
+    }
+
+    func extendRadio() async {
+        guard radio, !radioLoading, let seed = queue.last ?? current else { return }
+        radioLoading = true
+        defer { radioLoading = false }
+        guard let more = try? await API.radio(seed.id) else { return }
+        let have = Set(queue.map(\.id)).union(played.suffix(50))
+        let add = more.filter { !have.contains($0.id) }
+        if !add.isEmpty { queue.append(contentsOf: add) }
+    }
+
+    private func prefetchNext() {
+        let next = queue.dropFirst(index + 1).prefix(2)
+        for t in next { Task.detached(priority: .utility) { _ = try? await Resolver.shared.resolve(t.id) } }
+    }
+
+    // MARK: - Cola
+
+    func playNext(_ t: Track) {
+        if queue.isEmpty { playNow(t); return }
+        queue.insert(t, at: min(index + 1, queue.count))
+        toast = "Sonará después: \(t.title)"
+    }
+    func addToQueue(_ t: Track) {
+        if queue.isEmpty { playNow(t); return }
+        queue.append(t)
+        toast = "Añadida a la cola"
+    }
+    func removeFromQueue(_ offsets: IndexSet) {
+        let cur = current?.id
+        queue.remove(atOffsets: offsets)
+        if let cur, let i = queue.firstIndex(where: { $0.id == cur }) { index = i }
+        else if index >= queue.count { index = max(0, queue.count - 1) }
+    }
+    func moveInQueue(_ from: IndexSet, _ to: Int) {
+        let cur = current?.id
+        queue.move(fromOffsets: from, toOffset: to)
+        if let cur, let i = queue.firstIndex(where: { $0.id == cur }) { index = i }
+    }
+    func clearQueue() {
+        guard let t = current else { queue = []; return }
+        queue = [t]; index = 0
+    }
+
+    func startRadio(from t: Track) {
+        radio = true
+        queue = [t]
+        playIndex(0)
+        Task { await extendRadio() }
+        toast = "📻 Radio de «\(t.title)»"
+    }
+
+    func favRadio() {
+        guard let f = favs.randomElement() else { return }
+        startRadio(from: f)
+        toast = "📻 Radio de tus favoritas"
+    }
+
+    // MARK: - Favoritos y listas
+
+    func isFav(_ t: Track) -> Bool { favs.contains { $0.id == t.id } }
+    func toggleFav(_ t: Track) {
+        if let i = favs.firstIndex(where: { $0.id == t.id }) { favs.remove(at: i); toast = "Quitada de favoritos" }
+        else { favs.insert(t, at: 0); toast = "❤️ Añadida a favoritos" }
+        updateNowPlaying()
+    }
+
+    @discardableResult
+    func createPlaylist(_ name: String, tracks: [Track] = []) -> Playlist {
+        let p = Playlist(id: "p" + String(Int(Date().timeIntervalSince1970 * 1000), radix: 36), name: name, tracks: tracks)
+        playlists.insert(p, at: 0)
+        return p
+    }
+    func add(_ t: Track, to pid: String) {
+        guard let i = playlists.firstIndex(where: { $0.id == pid }) else { return }
+        if playlists[i].tracks.contains(where: { $0.id == t.id }) { toast = "Ya estaba en «\(playlists[i].name)»"; return }
+        playlists[i].tracks.append(t)
+        toast = "Añadida a «\(playlists[i].name)»"
+    }
+    func removeTracks(_ offsets: IndexSet, from pid: String) {
+        guard let i = playlists.firstIndex(where: { $0.id == pid }) else { return }
+        playlists[i].tracks.remove(atOffsets: offsets)
+    }
+    func moveTracks(_ from: IndexSet, _ to: Int, in pid: String) {
+        guard let i = playlists.firstIndex(where: { $0.id == pid }) else { return }
+        playlists[i].tracks.move(fromOffsets: from, toOffset: to)
+    }
+    func rename(_ pid: String, to name: String) {
+        guard let i = playlists.firstIndex(where: { $0.id == pid }) else { return }
+        playlists[i].name = name
+    }
+    func deletePlaylist(_ pid: String) { playlists.removeAll { $0.id == pid } }
+
+    // MARK: - Historial: tus artistas y búsquedas recientes
+
+    private func noteListen(_ t: Track) {
+        played.append(t.id)
+        if played.count > 300 { played.removeFirst(played.count - 300) }
+        let name = mainArtist(t.channel)
+        guard !name.isEmpty else { return }
+        let k = name.lowercased()
+        var s = artistStats[k] ?? ArtistStat(name: name, n: 0, last: Date(), thumb: t.thumb)
+        s.n += 1; s.last = Date(); s.thumb = t.thumb
+        artistStats[k] = s
+        if artistStats.count > 300 {
+            for (key, _) in artistStats.sorted(by: { $0.value.n < $1.value.n }).prefix(artistStats.count - 300) { artistStats[key] = nil }
+        }
+    }
+
+    /// Tus artistas más escuchados (lo reciente pesa más; cada favorita suma 2)
+    func topArtists(_ n: Int = 8) -> [(name: String, thumb: String?)] {
+        var score: [String: (name: String, thumb: String?, v: Double)] = [:]
+        for (k, a) in artistStats {
+            let days = Date().timeIntervalSince(a.last) / 86400
+            score[k] = (a.name, a.thumb, Double(a.n) * pow(0.5, days / 30))
+        }
+        for f in favs {
+            let name = mainArtist(f.channel); if name.isEmpty { continue }
+            let k = name.lowercased()
+            let cur = score[k] ?? (name, f.thumb, 0)
+            score[k] = (cur.name, cur.thumb, cur.v + 2)
+        }
+        var seen = Set<String>()
+        return score.values.filter { $0.v > 0 }.sorted { $0.v > $1.v }.compactMap { a in
+            let key = artistInfo[a.name.lowercased()]?.id ?? a.name.lowercased()
+            if seen.contains(key) { return nil }
+            seen.insert(key)
+            return (a.name, a.thumb)
+        }.prefix(n).map { $0 }
+    }
+
+    func info(for name: String) async -> ArtistInfo? {
+        if let a = artistInfo[name.lowercased()] { return a }
+        guard let a = try? await API.artist(name) else { return nil }
+        artistInfo[name.lowercased()] = a
+        return a
+    }
+
+    func playMix(_ name: String) {
+        toast = "Preparando el mix de \(name)…"
+        Task {
+            guard let a = await info(for: name) else { toast = "No encuentro a \(name) en YouTube Music"; return }
+            await playMix(a)
+        }
+    }
+
+    func playMix(_ a: ArtistInfo) async {
+        guard let tracks = try? await API.artistMix(a), !tracks.isEmpty else {
+            toast = "No se pudo preparar el mix de \(a.artist)"; return
+        }
+        radio = false
+        shuffle = false
+        play(tracks)
+        toast = "Mix de \(a.artist): \(tracks.count) canciones"
+    }
+
+    func rememberSearch(_ q: String) {
+        let t = q.trimmingCharacters(in: .whitespaces)
+        guard t.count >= 2 else { return }
+        searches = [t] + searches.filter { $0.lowercased() != t.lowercased() }
+        if searches.count > 15 { searches = Array(searches.prefix(15)) }
+    }
+
+    // MARK: - Guardar y recuperar
+
+    private struct Saved: Codable {
+        var queue: [Track]; var index: Int; var shuffle: Bool; var repeatMode: Int; var radio: Bool
+        var favs: [Track]; var playlists: [Playlist]; var searches: [String]
+        var artistStats: [String: ArtistStat]; var artistInfo: [String: ArtistInfo]; var position: Double?
+    }
+    private static let file = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("musicola.json")
+
+    private func scheduleSave() {
+        guard !restoring else { return }
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            self?.save()
+        }
+    }
+
+    func save() {
+        let s = Saved(queue: queue, index: index, shuffle: shuffle, repeatMode: repeatMode, radio: radio, favs: favs,
+                      playlists: playlists, searches: searches, artistStats: artistStats, artistInfo: artistInfo, position: position)
+        guard let data = try? JSONEncoder().encode(s) else { return }
+        try? FileManager.default.createDirectory(at: Self.file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: Self.file, options: .atomic)
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: Self.file), let s = try? JSONDecoder().decode(Saved.self, from: data) else { return }
+        queue = s.queue; index = min(s.index, max(0, s.queue.count - 1)); shuffle = s.shuffle; repeatMode = s.repeatMode
+        radio = s.radio; favs = s.favs; playlists = s.playlists; searches = s.searches
+        artistStats = s.artistStats; artistInfo = s.artistInfo
+        position = s.position ?? 0
+        duration = current?.duration ?? 0
+        if current != nil { updateNowPlaying() }
+    }
+}

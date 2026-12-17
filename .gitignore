@@ -8,3 +8,7 @@ captures/
 .kotlin/
 __pycache__/
 dist/
+ios/Musicola.xcodeproj/
+ios/build/
+ios/simbuild/
+ios/Payload/

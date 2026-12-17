@@ -4,6 +4,9 @@ on:
   push:
     paths-ignore:
       - "web/**"
+      - "ios/**"
+      - "extension/**"
+      - ".github/workflows/ios.yml"
       - "render.yaml"
       - "**.md"
     branches: [main]
