@@ -13,15 +13,15 @@ actor Resolver {
     }
 
     private var clients: [Client] = [
-        Client(key: "visionos", name: "VISIONOS", id: 101, version: "1.02",
+        Client(key: "visionos", name: "VISIONOS", id: 101, version: "1.04",
                userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-               extra: ["deviceMake": "Apple", "deviceModel": "RealityDevice17,1", "osName": "visionOS", "osVersion": "26.5.23O471"]),
+               extra: ["deviceMake": "Apple", "deviceModel": "RealityDevice17,1", "osName": "visionOS", "osVersion": "26.6.0.23O770"]),
         Client(key: "android_vr", name: "ANDROID_VR", id: 28, version: "1.65.10",
                userAgent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
                extra: ["deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L"]),
     ]
 
-    struct Resolved { let url: URL; let userAgent: String; let at: Date }
+    struct Resolved { let url: URL; let userAgent: String; let at: Date; let indexEnd: Int? }
     private var cache: [String: Resolved] = [:]
     private var inflight: [String: Task<Resolved, Error>] = [:]
 
@@ -45,21 +45,45 @@ actor Resolver {
 
     func invalidate(_ id: String) { cache[id] = nil }
 
+    /// Se pregunta primero al cliente que funcionó la última vez; si en 1,2 s no ha contestado
+    /// (o falla antes), también al otro. Gana la primera respuesta buena.
     private func fetch(_ id: String) async throws -> Resolved {
-        var last: Error = ResolveError(message: "sin clientes")
-        for (i, c) in clients.enumerated() {
-            do {
-                let url = try await request(id, c)
-                if i > 0 { clients.remove(at: i); clients.insert(c, at: 0) } // el que funciona, primero
-                return Resolved(url: url, userAgent: c.userAgent, at: Date())
-            } catch {
-                last = error
+        let cs = clients
+        let failed = AsyncStream<Void>.makeStream()
+        let r: (Int, Resolved)? = await withTaskGroup(of: (Int, Resolved)?.self) { g in
+            for (i, c) in cs.enumerated() {
+                g.addTask {
+                    if i > 0 {
+                        // espera 1,2 s o a que falle el anterior, lo que pase antes
+                        await withTaskGroup(of: Void.self) { w in
+                            w.addTask { try? await Task.sleep(nanoseconds: 1_200_000_000) }
+                            w.addTask { for await _ in failed.stream { break } }
+                            await w.next(); w.cancelAll()
+                        }
+                    }
+                    if Task.isCancelled { return nil }
+                    do {
+                        let (url, idx) = try await Self.request(id, c)
+                        return (i, Resolved(url: url, userAgent: c.userAgent, at: Date(), indexEnd: idx))
+                    } catch {
+                        print("[musicola] \(c.key): \(error.localizedDescription)")
+                        failed.continuation.yield()
+                        return nil
+                    }
+                }
             }
+            for await res in g { if let res { g.cancelAll(); return res } }
+            return nil
         }
-        throw last
+        failed.continuation.finish()
+        guard let (i, res) = r else { throw ResolveError(message: "YouTube no da el audio a este iPhone") }
+        if i > 0, let k = clients.firstIndex(where: { $0.key == cs[i].key }) { // el que funciona, primero
+            let c = clients.remove(at: k); clients.insert(c, at: 0)
+        }
+        return res
     }
 
-    private func request(_ id: String, _ c: Client) async throws -> URL {
+    private static func request(_ id: String, _ c: Client) async throws -> (URL, Int?) {
         var client: [String: Any] = ["clientName": c.name, "clientVersion": c.version, "hl": "es", "gl": "ES"]
         c.extra.forEach { client[$0.key] = $0.value }
         let body: [String: Any] = [
@@ -70,7 +94,7 @@ actor Resolver {
         var req = URLRequest(url: URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false")!)
         req.httpMethod = "POST"
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        req.timeoutInterval = 12
+        req.timeoutInterval = 8
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(c.userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(String(c.id), forHTTPHeaderField: "X-YouTube-Client-Name")
@@ -87,13 +111,14 @@ actor Resolver {
             throw ResolveError(message: (status?["reason"] as? String) ?? "vídeo no reproducible")
         }
         let formats = ((json["streamingData"] as? [String: Any])?["adaptiveFormats"] as? [[String: Any]]) ?? []
-        struct F { let url: String; let mime: String; let bitrate: Int; let isDefault: Bool; let itag: Int }
+        struct F { let url: String; let mime: String; let bitrate: Int; let isDefault: Bool; let itag: Int; let indexEnd: Int? }
         let audio: [F] = formats.compactMap { f in
             guard let mime = f["mimeType"] as? String, mime.hasPrefix("audio/"),
                   let url = f["url"] as? String, !url.isEmpty, (f["isDrc"] as? Bool) != true else { return nil }
             let track = f["audioTrack"] as? [String: Any]
             return F(url: url, mime: mime, bitrate: f["bitrate"] as? Int ?? 0,
-                     isDefault: track == nil || (track?["audioIsDefault"] as? Bool ?? false), itag: f["itag"] as? Int ?? 0)
+                     isDefault: track == nil || (track?["audioIsDefault"] as? Bool ?? false), itag: f["itag"] as? Int ?? 0,
+                     indexEnd: ((f["indexRange"] as? [String: Any])?["end"] as? String).flatMap { Int($0) })
         }
         // iPhone: solo AAC (mp4); el opus/webm no lo reproduce AVPlayer
         let pool = audio.filter { $0.isDefault && $0.mime.hasPrefix("audio/mp4") }
@@ -102,6 +127,6 @@ actor Resolver {
               let u = URL(string: best.url) else {
             throw ResolveError(message: "sin audio compatible")
         }
-        return u
+        return (u, best.indexEnd)
     }
 }

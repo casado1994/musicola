@@ -37,7 +37,6 @@ final class Player: ObservableObject {
     private var itemObservers: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
     private var loadToken = UUID()
-    private var triedServer = Set<String>()
     private var played: [String] = []
     private var radioLoading = false
     private var saveTask: Task<Void, Never>?
@@ -56,6 +55,7 @@ final class Player: ObservableObject {
         }
         setupSession()
         setupRemote()
+        if let c = current { prepare(c.id) } // «Seguir escuchando» lista para sonar al momento
     }
 
     // MARK: - Sesión de audio, pantalla de bloqueo y CarPlay «Reproduciendo»
@@ -176,37 +176,107 @@ final class Player: ObservableObject {
         prefetchNext()
     }
 
-    private func load(_ t: Track, autoplay: Bool, at: Double = 0, useServer: Bool = false) {
+    /// De dónde sale el audio, por orden de preferencia. Si una forma falla o no arranca en
+    /// unos segundos, se pasa a la siguiente.
+    enum Source: Int, CaseIterable {
+        case hls          // lista HLS hecha en el iPhone apuntando a YouTube (arranque inmediato)
+        case direct       // el archivo de YouTube tal cual (el iPhone lo recorre antes de sonar)
+        case serverHls    // el servidor de Musicola, en HLS
+        case server       // el servidor, archivo normal
+        var name: String { ["iphone-hls", "iphone-directo", "servidor-hls", "servidor"][rawValue] }
+    }
+    private var attempt: [String: Source] = [:]
+    private struct Timing { var id: String; var start: Date; var resolve: Int?; var index: Int?; var source: Source; var reported = false }
+    private var timing: Timing?
+
+    private func load(_ t: Track, autoplay: Bool, at: Double = 0, from: Source? = nil) {
         let token = UUID()
         loadToken = token
         isLoading = true
         player.pause()
         Task {
-            var url: URL
+            var source = from ?? attempt[t.id] ?? .hls
+            let start = Date()
+            var url = API.serverStream(t.id)
             var headers: [String: String] = [:]
-            if useServer || triedServer.contains(t.id) {
-                url = API.serverStream(t.id)
-            } else {
+            var resolveMs: Int?, indexMs: Int?
+            var hls = false
+            if source.rawValue <= Source.direct.rawValue {
                 do {
                     let r = try await Resolver.shared.resolve(t.id)
-                    url = r.url
+                    resolveMs = Int(Date().timeIntervalSince(start) * 1000)
                     headers["User-Agent"] = r.userAgent
+                    url = r.url
+                    if source == .hls {
+                        let t1 = Date()
+                        do {
+                            url = try await Hls.shared.prepare(t.id, r)
+                            hls = true
+                            indexMs = Int(Date().timeIntervalSince(t1) * 1000)
+                        } catch {
+                            print("[musicola] sin HLS (\(error.localizedDescription)): archivo directo")
+                            source = .direct
+                        }
+                    }
                 } catch {
                     print("[musicola] audio desde el iPhone falló (\(error.localizedDescription)); uso el servidor")
-                    triedServer.insert(t.id)
-                    url = API.serverStream(t.id)
+                    source = .serverHls
                 }
             }
+            if source == .serverHls { url = API.serverHls(t.id) }
+            if source == .server { url = API.serverStream(t.id) }
+            attempt[t.id] = source
             guard token == loadToken else { return }
             let asset = AVURLAsset(url: url, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            if hls { asset.resourceLoader.setDelegate(Hls.shared, queue: Hls.shared.queue) }
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 20
+            item.preferredForwardBufferDuration = 30
+            timing = Timing(id: t.id, start: start, resolve: resolveMs, index: indexMs, source: source)
             observe(item, track: t, at: at)
             player.replaceCurrentItem(with: item)
             if at > 1 { await player.seek(to: CMTime(seconds: at, preferredTimescale: 600)) }
-            if autoplay { player.play(); isPlaying = true }
+            guard token == loadToken else { return }
+            if autoplay { player.playImmediately(atRate: 1); isPlaying = true }
             updateNowPlaying()
+            // Vigilante: si en 7 s no suena, se prueba la siguiente forma
+            if autoplay {
+                try? await Task.sleep(nanoseconds: 7_000_000_000)
+                if token == loadToken, player.timeControlStatus == .waitingToPlayAtSpecifiedRate, player.currentItem === item {
+                    fallback(t, reason: "no arrancó en 7 s")
+                }
+            }
         }
+    }
+
+    /// Pasa a la siguiente forma de conseguir el audio de esta canción.
+    private func fallback(_ t: Track, reason: String) {
+        guard current?.id == t.id else { return }
+        let cur = attempt[t.id] ?? .hls
+        report(t, extra: ["fallo": "\(cur.name): \(reason)"])
+        if cur == .hls { Hls.shared.invalidate(t.id) }
+        if cur == .direct { Task { await Resolver.shared.invalidate(t.id) } }
+        guard let next = Source(rawValue: cur.rawValue + 1) else {
+            attempt[t.id] = nil
+            isLoading = false
+            toast = "No se pudo reproducir «\(t.title)»"
+            self.next()
+            return
+        }
+        attempt[t.id] = next
+        load(t, autoplay: true, at: position, from: next)
+    }
+
+    /// Tiempos de arranque, visibles en la página /debug del servidor (como los de la web).
+    private func report(_ t: Track, extra: [String: String] = [:]) {
+        var body: [String: Any] = ["cancion": String(t.title.prefix(40)), "motor": "app iPhone"]
+        if let tm = timing, tm.id == t.id {
+            body["fuente"] = tm.source.name
+            body["hasta_sonar_ms"] = Int(Date().timeIntervalSince(tm.start) * 1000)
+            if let v = tm.resolve { body["youtube_ms"] = v }
+            if let v = tm.index { body["indice_ms"] = v }
+        }
+        extra.forEach { body[$0.key] = $0.value }
+        API.debug(body)
     }
 
     private func observe(_ item: AVPlayerItem, track t: Track, at: Double) {
@@ -216,17 +286,8 @@ final class Player: ObservableObject {
             Task { @MainActor in
                 guard let self, self.player.currentItem === item else { return }
                 if item.status == .failed {
-                    // Falla el audio: se intenta otra vez desde el iPhone y luego el del servidor
-                    let pos = self.position
-                    if !self.triedServer.contains(t.id) {
-                        await Resolver.shared.invalidate(t.id)
-                        self.triedServer.insert(t.id)
-                        self.load(t, autoplay: true, at: pos, useServer: true)
-                    } else {
-                        self.isLoading = false
-                        self.toast = "No se pudo reproducir «\(t.title)»"
-                        self.next()
-                    }
+                    print("[musicola] fallo: \(item.error?.localizedDescription ?? "?")")
+                    self.fallback(t, reason: item.error?.localizedDescription ?? "error")
                 }
             }
         })
@@ -234,6 +295,11 @@ final class Player: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isLoading = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                if p.timeControlStatus == .playing, var tm = self.timing, !tm.reported, tm.id == self.current?.id {
+                    tm.reported = true
+                    self.timing = tm
+                    if let c = self.current { self.report(c) }
+                }
                 let playing = p.timeControlStatus != .paused
                 if playing != self.isPlaying { self.isPlaying = playing; self.updateNowPlaying() }
             }
@@ -306,9 +372,18 @@ final class Player: ObservableObject {
         if !add.isEmpty { queue.append(contentsOf: add) }
     }
 
+    /// Deja preparadas las dos siguientes (dirección e índice) para que empiecen al instante.
     private func prefetchNext() {
         let next = queue.dropFirst(index + 1).prefix(2)
-        for t in next { Task.detached(priority: .utility) { _ = try? await Resolver.shared.resolve(t.id) } }
+        for t in next { prepare(t.id) }
+    }
+
+    /// Prepara una canción sin reproducirla (también al pulsar sobre una de la lista).
+    func prepare(_ id: String) {
+        guard (attempt[id] ?? .hls) == .hls else { return }
+        Task {
+            if let r = try? await Resolver.shared.resolve(id) { _ = try? await Hls.shared.prepare(id, r) }
+        }
     }
 
     // MARK: - Cola

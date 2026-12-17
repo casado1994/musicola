@@ -58,5 +58,14 @@ enum API {
     }
     /// Audio servido por el servidor (reserva si YouTube no responde desde el iPhone)
     static func serverStream(_ id: String) -> URL { url("/api/stream/\(id)") }
+    static func serverHls(_ id: String) -> URL { url("/api/hls/\(id).m3u8") }
+    /// Tiempos de arranque para la página /debug del servidor
+    static func debug(_ body: [String: Any]) {
+        var req = URLRequest(url: url("/api/debug/client"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        session.dataTask(with: req).resume()
+    }
     static func shareURL(_ t: Track) -> URL { url("/", ["v": t.id]) }
 }

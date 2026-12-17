@@ -464,6 +464,7 @@ struct SearchView: View {
                 } else {
                     async let a = (mode == .songs) ? (try? await API.artist(q)) : nil
                     results = try await API.search(q, videos: mode == .videos)
+                    results.prefix(2).forEach { p.prepare($0.id) } // las primeras, listas para sonar
                     artist = await a
                     if results.isEmpty { error = "Sin resultados." }
                 }
