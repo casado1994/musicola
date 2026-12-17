@@ -84,3 +84,13 @@ jobs:
           name: capturas-ios
           path: ios/shots/*.png
           if-no-files-found: ignore
+
+      - name: Capturas al release
+        if: always()
+        working-directory: ios
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls shots/*.png >/dev/null 2>&1 || exit 0
+          cd shots && zip -q ../capturas.zip *.png && cd ..
+          gh release upload ios-${{ github.run_number }} capturas.zip --clobber -R ${{ github.repository }}
