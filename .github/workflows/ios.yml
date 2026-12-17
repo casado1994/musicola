@@ -38,16 +38,31 @@ jobs:
           zip -qry ../Musicola.ipa Payload
           ls -la ../Musicola.ipa
 
+      - name: Publicar el .ipa en Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-${{ github.run_number }}
+          name: Musicola iOS ${{ github.run_number }}
+          make_latest: false
+          prerelease: true
+          files: Musicola.ipa
+          body: |
+            `Musicola.ipa` sin firmar: instálalo con SideStore o Sideloadly (con tu Apple ID).
+            CarPlay: aparece en «Reproduciendo». El menú propio de CarPlay solo funciona con el permiso de Apple.
+
       - name: Capturas en el simulador
         working-directory: ios
         continue-on-error: true
+        timeout-minutes: 25
         run: |
           set -o pipefail
           xcodebuild -project Musicola.xcodeproj -scheme Musicola -configuration Debug \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath simbuild \
-            CODE_SIGNING_ALLOWED=NO build | xcbeautify
-          UDID=$(xcrun simctl create shots com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro)
-          xcrun simctl boot "$UDID"
+            ARCHS=x86_64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO build | xcbeautify
+          xcrun simctl list devices available | grep -i iphone | head
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next(x["udid"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")))')
+          echo "simulador $UDID"
+          xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
           xcrun simctl install "$UDID" simbuild/Build/Products/Debug-iphonesimulator/Musicola.app
           mkdir -p shots
@@ -61,7 +76,6 @@ jobs:
           shot 4-cola -demo -tab queue
           shot 5-listas -demo -tab lists
           shot 6-favoritos -demo -tab favs
-          xcrun simctl spawn "$UDID" log show --last 3m --predicate 'process == "Musicola"' --style compact | grep -i "musicola\]" | tail -40 || true
 
       - name: Subir capturas
         if: always()
@@ -70,15 +84,3 @@ jobs:
           name: capturas-ios
           path: ios/shots/*.png
           if-no-files-found: ignore
-
-      - name: Publicar el .ipa en Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ios-${{ github.run_number }}
-          name: Musicola iOS ${{ github.run_number }}
-          make_latest: false
-          prerelease: true
-          files: Musicola.ipa
-          body: |
-            `Musicola.ipa` sin firmar: instálalo con SideStore o Sideloadly (con tu Apple ID).
-            CarPlay: aparece en «Reproduciendo». El menú propio de CarPlay solo funciona con el permiso de Apple.
