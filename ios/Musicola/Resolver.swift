@@ -13,8 +13,9 @@ actor Resolver {
     }
 
     private var clients: [Client] = [
+        // Igual que el APK (NewPipeExtractor): la app de YouTube de las Apple Vision Pro
         Client(key: "visionos", name: "VISIONOS", id: 101, version: "1.04",
-               userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+               userAgent: "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; es_ES)",
                extra: ["deviceMake": "Apple", "deviceModel": "RealityDevice17,1", "osName": "visionOS", "osVersion": "26.6.0.23O770"]),
         Client(key: "android_vr", name: "ANDROID_VR", id: 28, version: "1.65.10",
                userAgent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
@@ -45,6 +46,9 @@ actor Resolver {
 
     func invalidate(_ id: String) { cache[id] = nil }
 
+    private var errors: [String] = []
+    private func note(_ e: String) { errors.append(String(e.prefix(120))) }
+
     /// Se pregunta primero al cliente que funcionó la última vez; si en 1,2 s no ha contestado
     /// (o falla antes), también al otro. Gana la primera respuesta buena.
     private func fetch(_ id: String) async throws -> Resolved {
@@ -67,6 +71,7 @@ actor Resolver {
                         return (i, Resolved(url: url, userAgent: c.userAgent, at: Date(), indexEnd: idx))
                     } catch {
                         print("[musicola] \(c.key): \(error.localizedDescription)")
+                        await self.note("\(c.key): \(error.localizedDescription)")
                         failed.continuation.yield()
                         return nil
                     }
@@ -76,7 +81,11 @@ actor Resolver {
             return nil
         }
         failed.continuation.finish()
-        guard let (i, res) = r else { throw ResolveError(message: "YouTube no da el audio a este iPhone") }
+        guard let (i, res) = r else {
+            let why = errors.joined(separator: " | "); errors = []
+            throw ResolveError(message: why.isEmpty ? "YouTube no da el audio a este iPhone" : why)
+        }
+        errors = []
         if i > 0, let k = clients.firstIndex(where: { $0.key == cs[i].key }) { // el que funciona, primero
             let c = clients.remove(at: k); clients.insert(c, at: 0)
         }
