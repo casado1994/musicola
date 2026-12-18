@@ -560,7 +560,6 @@ struct QueueView: View {
         .overlay { if p.queue.isEmpty { Text("La cola está vacía").foregroundStyle(.secondary) } }
         .navigationTitle("Cola")
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) { if !p.queue.isEmpty { EditButton() } }
             ToolbarItem(placement: .topBarTrailing) {
                 if p.queue.count > 1 { Button("Vaciar") { p.clearQueue() } }
             }
