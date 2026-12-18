@@ -13,8 +13,20 @@ final class Player: ObservableObject {
     @Published var index: Int = 0 { didSet { scheduleSave() } }
     @Published var isPlaying = false
     @Published var isLoading = false
-    @Published var position: Double = 0
-    @Published var duration: Double = 0
+    /// Posición y duración van aparte: cambian cada medio segundo y no deben redibujar toda la app
+    final class Clock: ObservableObject {
+        @Published var position: Double = 0
+        @Published var duration: Double = 0
+    }
+    let clock = Clock()
+    var position: Double {
+        get { clock.position }
+        set { if abs(clock.position - newValue) > 0.01 { clock.position = newValue } }
+    }
+    var duration: Double {
+        get { clock.duration }
+        set { if clock.duration != newValue { clock.duration = newValue } }
+    }
     @Published var shuffle = false { didSet { scheduleSave() } }
     @Published var repeatMode = 0 { didSet { scheduleSave() } } // 0 no, 1 toda la cola, 2 la canción
     @Published var radio = true { didSet { scheduleSave() } }
@@ -300,7 +312,8 @@ final class Player: ObservableObject {
         itemObservers.append(player.observe(\.timeControlStatus) { [weak self] p, _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.isLoading = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                let loading = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                if loading != self.isLoading { self.isLoading = loading }
                 if p.timeControlStatus == .playing, var tm = self.timing, !tm.reported, tm.id == self.current?.id {
                     tm.reported = true
                     self.timing = tm

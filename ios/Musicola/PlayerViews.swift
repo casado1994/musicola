@@ -32,14 +32,7 @@ struct MiniPlayer: View {
                     }.buttonStyle(.plain)
                 }
                 .padding(.leading, 6).padding(.vertical, 6)
-                GeometryReader { g in
-                    let frac = p.duration > 0 ? min(1, p.position / p.duration) : 0
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.white.opacity(0.12))
-                        Capsule().fill(Color.white).frame(width: g.size.width * frac)
-                    }
-                }
-                .frame(height: 2).padding(.horizontal, 8).padding(.bottom, 1)
+                ProgressLine().frame(height: 2).padding(.horizontal, 8).padding(.bottom, 1)
             }
             .background(panel, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
@@ -59,8 +52,6 @@ struct FullPlayerView: View {
     let onClose: () -> Void
     let onQueue: () -> Void
     @Environment(\.verticalSizeClass) var vSize
-    @State private var dragging = false
-    @State private var dragValue: Double = 0
     @State private var pull: CGFloat = 0
     @State private var addTarget: Track?
 
@@ -127,19 +118,7 @@ struct FullPlayerView: View {
                     Image(systemName: p.isFav(t) ? "heart.fill" : "heart").font(.title2).foregroundStyle(p.isFav(t) ? accent : .secondary)
                 }.frame(width: 40, height: 40)
             }
-            let dur = max(p.duration, 1)
-            Slider(value: Binding(get: { dragging ? dragValue : min(p.position, dur) },
-                                  set: { dragValue = $0 }),
-                   in: 0...dur, onEditingChanged: { editing in
-                       if editing { dragging = true; dragValue = p.position } else { p.seek(dragValue); dragging = false }
-                   })
-                .tint(.white)
-            HStack {
-                Text(fmtTime(dragging ? dragValue : p.position))
-                Spacer()
-                Text(fmtTime(p.duration))
-            }
-            .font(.caption).foregroundStyle(.secondary)
+            SeekBar()
             HStack {
                 Button { p.shuffle.toggle() } label: { Image(systemName: "shuffle").foregroundStyle(p.shuffle ? accent : .secondary) }
                 Spacer()
@@ -174,6 +153,45 @@ struct FullPlayerView: View {
                 Spacer()
             }
             .padding(.top, 8)
+        }
+    }
+}
+
+// La posición de la canción cambia dos veces por segundo: solo se redibujan estas piezas,
+// no toda la app (si no, los menús abiertos parpadean).
+struct ProgressLine: View {
+    @ObservedObject var clock = Player.shared.clock
+    var body: some View {
+        GeometryReader { g in
+            let frac = clock.duration > 0 ? min(1, clock.position / clock.duration) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.12))
+                Capsule().fill(Color.white).frame(width: g.size.width * frac)
+            }
+        }
+    }
+}
+
+struct SeekBar: View {
+    @ObservedObject var clock = Player.shared.clock
+    @State private var dragging = false
+    @State private var dragValue: Double = 0
+    var body: some View {
+        let dur = max(clock.duration, 1)
+        VStack(spacing: 10) {
+            Slider(value: Binding(get: { dragging ? dragValue : min(clock.position, dur) },
+                                  set: { dragValue = $0 }),
+                   in: 0...dur, onEditingChanged: { editing in
+                       if editing { dragging = true; dragValue = clock.position }
+                       else { Player.shared.seek(dragValue); dragging = false }
+                   })
+                .tint(.white)
+            HStack {
+                Text(fmtTime(dragging ? dragValue : clock.position))
+                Spacer()
+                Text(fmtTime(clock.duration))
+            }
+            .font(.caption).foregroundStyle(.secondary)
         }
     }
 }
