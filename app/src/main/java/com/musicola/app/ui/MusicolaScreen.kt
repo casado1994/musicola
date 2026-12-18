@@ -1,5 +1,12 @@
 package com.musicola.app.ui
 
+import android.os.SystemClock
+import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.runtime.mutableLongStateOf
+import com.musicola.app.playback.SleepTimer
+import kotlinx.coroutines.delay
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -720,6 +727,37 @@ private fun MiniPlayer(vm: PlayerViewModel, onAddToList: (Track) -> Unit, edge: 
 }
 
 /** Reproductor a pantalla completa, como el de Spotify. */
+/** Botón del temporizador de suspensión con su menú de opciones */
+@Composable
+private fun SleepAction() {
+    var open by remember { mutableStateOf(false) }
+    // Refresca la cuenta atrás cada segundo mientras está activa
+    var now by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(SleepTimer.endsAt) {
+        while (SleepTimer.endsAt > 0) { now = SystemClock.elapsedRealtime(); delay(1000) }
+    }
+    val left = if (SleepTimer.endsAt > 0) (SleepTimer.endsAt - (if (now == 0L) SystemClock.elapsedRealtime() else now)).coerceAtLeast(0) else 0L
+    Box {
+        Column(horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.clip(CircleShape).clickable { open = true }.padding(horizontal = 6.dp, vertical = 4.dp)) {
+            Icon(Icons.Default.Bedtime, "Temporizador de suspensión", tint = if (SleepTimer.active) Accent else Muted)
+            if (SleepTimer.endsAt > 0) Text(fmt(left), color = Accent, fontSize = 10.sp, maxLines = 1)
+            else if (SleepTimer.atEndOfTrack) Text("fin", color = Accent, fontSize = 10.sp, maxLines = 1)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = Panel) {
+            Text("Temporizador de suspensión", color = Muted, fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+            listOf(5 to "5 minutos", 15 to "15 minutos", 30 to "30 minutos", 60 to "1 hora").forEach { (m, label) ->
+                DropdownMenuItem(text = { Text(label) }, onClick = { SleepTimer.start(m); open = false })
+            }
+            DropdownMenuItem(text = { Text("Fin del episodio") }, onClick = { SleepTimer.startEndOfTrack(); open = false })
+            if (SleepTimer.active) {
+                DropdownMenuItem(text = { Text("Desactivar", color = Accent) }, onClick = { SleepTimer.cancel(); open = false })
+            }
+        }
+    }
+}
+
 @Composable
 private fun FullPlayer(vm: PlayerViewModel, onAddToList: (Track) -> Unit, onClose: () -> Unit, onQueue: () -> Unit) {
     val t = vm.current ?: return
@@ -765,6 +803,8 @@ private fun FullPlayer(vm: PlayerViewModel, onAddToList: (Track) -> Unit, onClos
                             Text(t.title, fontWeight = FontWeight.Bold, fontSize = 22.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(t.artist, color = Muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
+                        // Temporizador de suspensión, a la izquierda de compartir
+                        SleepAction()
                         // Compartir, al lado del corazón
                         IconButton(onClick = { shareTrack(context, t) }) { Icon(Icons.Default.Share, "Compartir canción", tint = Muted) }
                         FavAction(vm, t)

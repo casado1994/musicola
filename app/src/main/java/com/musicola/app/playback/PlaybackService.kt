@@ -162,6 +162,7 @@ class PlaybackService : MediaLibraryService() {
             .setHandleAudioBecomingNoisy(true) // pausa al desconectar los auriculares
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
+        SleepTimer.attach(player)
 
         player.addListener(object : Player.Listener {
             private var retriedId: String? = null
@@ -229,6 +230,7 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+        SleepTimer.detach()
         scope.cancel()
         session?.run {
             player.release()
