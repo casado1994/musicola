@@ -34,7 +34,7 @@ enum DemoData {
         if p.queue.isEmpty { p.queue = tracks; p.index = 0; p.duration = 352; p.position = 95 }
         if p.playlists.isEmpty { p.createPlaylist("Para el coche", tracks: tracks) }
         // Prueba de arranque (-autoplay): suena la primera y a los 15 s salta a la siguiente
-        if ProcessInfo.processInfo.arguments.contains("-autoplay") {
+        if ProcessInfo.processInfo.arguments.contains("-autoplay") || ProcessInfo.processInfo.arguments.contains("-testhls") {
             p.queue = tracks
             p.playIndex(0)
             Task { try? await Task.sleep(nanoseconds: 15_000_000_000); p.next() }

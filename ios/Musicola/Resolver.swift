@@ -94,7 +94,7 @@ actor Resolver {
         var req = URLRequest(url: URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false")!)
         req.httpMethod = "POST"
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        req.timeoutInterval = 8
+        req.timeoutInterval = 6
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(c.userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(String(c.id), forHTTPHeaderField: "X-YouTube-Client-Name")

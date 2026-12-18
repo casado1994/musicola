@@ -186,6 +186,8 @@ final class Player: ObservableObject {
         var name: String { ["iphone-hls", "iphone-directo", "servidor-hls", "servidor"][rawValue] }
     }
     private var attempt: [String: Source] = [:]
+    private var iphoneBlockedUntil = Date.distantPast // YouTube no da audio a este iPhone: al servidor directamente
+    private let testHls = ProcessInfo.processInfo.arguments.contains("-testhls")
     private struct Timing { var id: String; var start: Date; var resolve: Int?; var index: Int?; var source: Source; var reported = false }
     private var timing: Timing?
 
@@ -195,7 +197,7 @@ final class Player: ObservableObject {
         isLoading = true
         player.pause()
         Task {
-            var source = from ?? attempt[t.id] ?? .hls
+            var source = from ?? attempt[t.id] ?? (Date() < iphoneBlockedUntil ? .serverHls : .hls)
             let start = Date()
             var url = API.serverStream(t.id)
             var headers: [String: String] = [:]
@@ -203,7 +205,9 @@ final class Player: ObservableObject {
             var hls = false
             if source.rawValue <= Source.direct.rawValue {
                 do {
-                    let r = try await Resolver.shared.resolve(t.id)
+                    // -testhls (solo pruebas): la lista HLS del iPhone, pero con el audio del servidor
+                    let r = testHls ? Resolver.Resolved(url: API.serverStream(t.id), userAgent: "Musicola", at: Date(), indexEnd: nil)
+                                    : try await Resolver.shared.resolve(t.id)
                     resolveMs = Int(Date().timeIntervalSince(start) * 1000)
                     headers["User-Agent"] = r.userAgent
                     url = r.url
@@ -220,6 +224,8 @@ final class Player: ObservableObject {
                     }
                 } catch {
                     print("[musicola] audio desde el iPhone falló (\(error.localizedDescription)); uso el servidor")
+                    report(t, extra: ["fallo": "youtube desde el iPhone (\(Int(Date().timeIntervalSince(start) * 1000)) ms): \(error.localizedDescription)"])
+                    iphoneBlockedUntil = Date().addingTimeInterval(600)
                     source = .serverHls
                 }
             }
@@ -238,8 +244,8 @@ final class Player: ObservableObject {
             guard token == loadToken else { return }
             if autoplay { player.playImmediately(atRate: 1); isPlaying = true }
             updateNowPlaying()
-            // Vigilante: si en 7 s no suena, se prueba la siguiente forma
-            if autoplay {
+            // Vigilante: si la lista HLS del iPhone no suena en 7 s, se prueba la siguiente forma
+            if autoplay && source == .hls {
                 try? await Task.sleep(nanoseconds: 7_000_000_000)
                 if token == loadToken, player.timeControlStatus == .waitingToPlayAtSpecifiedRate, player.currentItem === item {
                     fallback(t, reason: "no arrancó en 7 s")
