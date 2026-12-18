@@ -64,7 +64,16 @@ final class Hls {
     private func build(_ id: String, _ r: Resolver.Resolved) async throws {
         let end = r.indexEnd.map { max($0, 1023) } ?? 16383
         let head = try await Self.fetch(r.url, rn: 0, from: 0, to: end, ua: r.userAgent)
-        guard let (initEnd, segs) = Self.index(head), !segs.isEmpty else { throw HlsError(message: "audio sin índice") }
+        guard let (initEnd, raw) = Self.index(head), !raw.isEmpty else { throw HlsError(message: "audio sin índice") }
+        // En algunos audios la escala de tiempo del índice no coincide con la real y las duraciones
+        // salen el doble (o la mitad): se ajustan a la duración que da YouTube.
+        var segs = raw
+        let total = raw.reduce(0) { $0 + $1.dur }
+        if let real = r.seconds, real > 1, total > 0, abs(total / real - 1) > 0.05 {
+            let k = real / total
+            segs = raw.map { Seg(off: $0.off, len: $0.len, dur: $0.dur * k) }
+            print("[musicola] duraciones corregidas x\(String(format: "%.2f", k))")
+        }
         lock.lock()
         entries[id] = Entry(url: r.url, userAgent: r.userAgent, initEnd: initEnd, segs: segs, at: Date(), rn: 1)
         if entries.count > 100 { entries.removeAll() }

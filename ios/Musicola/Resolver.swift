@@ -22,7 +22,7 @@ actor Resolver {
                extra: ["deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L"]),
     ]
 
-    struct Resolved { let url: URL; let userAgent: String; let at: Date; let indexEnd: Int? }
+    struct Resolved { let url: URL; let userAgent: String; let at: Date; let indexEnd: Int?; var seconds: Double? = nil }
     private var cache: [String: Resolved] = [:]
     private var inflight: [String: Task<Resolved, Error>] = [:]
 
@@ -67,8 +67,8 @@ actor Resolver {
                     }
                     if Task.isCancelled { return nil }
                     do {
-                        let (url, idx) = try await Self.request(id, c)
-                        return (i, Resolved(url: url, userAgent: c.userAgent, at: Date(), indexEnd: idx))
+                        let (url, idx, secs) = try await Self.request(id, c)
+                        return (i, Resolved(url: url, userAgent: c.userAgent, at: Date(), indexEnd: idx, seconds: secs))
                     } catch {
                         print("[musicola] \(c.key): \(error.localizedDescription)")
                         await self.note("\(c.key): \(error.localizedDescription)")
@@ -116,7 +116,7 @@ actor Resolver {
     }
     static func forgetVisitor() { visitor = nil }
 
-    private static func request(_ id: String, _ c: Client) async throws -> (URL, Int?) {
+    private static func request(_ id: String, _ c: Client) async throws -> (URL, Int?, Double?) {
         var client: [String: Any] = ["clientName": c.name, "clientVersion": c.version, "hl": "es", "gl": "ES"]
         c.extra.forEach { client[$0.key] = $0.value }
         let vd = await visitorData(c)
@@ -148,14 +148,15 @@ actor Resolver {
             throw ResolveError(message: (status?["reason"] as? String) ?? "vídeo no reproducible")
         }
         let formats = ((json["streamingData"] as? [String: Any])?["adaptiveFormats"] as? [[String: Any]]) ?? []
-        struct F { let url: String; let mime: String; let bitrate: Int; let isDefault: Bool; let itag: Int; let indexEnd: Int? }
+        struct F { let url: String; let mime: String; let bitrate: Int; let isDefault: Bool; let itag: Int; let indexEnd: Int?; let ms: Double? }
         let audio: [F] = formats.compactMap { f in
             guard let mime = f["mimeType"] as? String, mime.hasPrefix("audio/"),
                   let url = f["url"] as? String, !url.isEmpty, (f["isDrc"] as? Bool) != true else { return nil }
             let track = f["audioTrack"] as? [String: Any]
             return F(url: url, mime: mime, bitrate: f["bitrate"] as? Int ?? 0,
                      isDefault: track == nil || (track?["audioIsDefault"] as? Bool ?? false), itag: f["itag"] as? Int ?? 0,
-                     indexEnd: ((f["indexRange"] as? [String: Any])?["end"] as? String).flatMap { Int($0) })
+                     indexEnd: ((f["indexRange"] as? [String: Any])?["end"] as? String).flatMap { Int($0) },
+                     ms: (f["approxDurationMs"] as? String).flatMap { Double($0) })
         }
         // iPhone: solo AAC (mp4); el opus/webm no lo reproduce AVPlayer
         let pool = audio.filter { $0.isDefault && $0.mime.hasPrefix("audio/mp4") }
@@ -164,6 +165,6 @@ actor Resolver {
               let u = URL(string: best.url) else {
             throw ResolveError(message: "sin audio compatible")
         }
-        return (u, best.indexEnd)
+        return (u, best.indexEnd, best.ms.map { $0 / 1000 })
     }
 }

@@ -66,7 +66,11 @@ final class Player: ObservableObject {
                     self.testPassed = true
                     API.debug(["cancion": String(c.title.prefix(40)), "motor": "app iPhone", "prueba": "pasa del minuto: \(Int(self.position)) s"])
                 }
-                if let d = self.player.currentItem?.duration.seconds, d.isFinite, d > 0 { self.duration = d }
+                if let d = self.player.currentItem?.duration.seconds, d.isFinite, d > 0 {
+                    // si el audio dice algo muy distinto de la duración conocida de la canción, manda la conocida
+                    if let known = self.current?.duration, known > 1, abs(d / known - 1) > 0.1 { self.duration = known }
+                    else { self.duration = d }
+                }
             }
         }
         setupSession()
