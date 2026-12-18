@@ -16,7 +16,7 @@ final class Hls {
 
     struct Seg { let off: Int; let len: Int; let dur: Double }
     private struct Entry {
-        var url: URL; var userAgent: String; var initEnd: Int; var segs: [Seg]; var at: Date; var rn = 0
+        var url: URL; var userAgent: String; var initEnd: Int; var segs: [Seg]; var at: Date; var rn = 0; var scale = 1.0
     }
 
     private let lock = NSLock()
@@ -30,6 +30,9 @@ final class Hls {
         let message: String
         var errorDescription: String? { message }
     }
+
+    /// Segundos reales por cada segundo del reloj del archivo (1 casi siempre)
+    func scale(_ id: String) -> Double { entry(id)?.scale ?? 1 }
 
     func invalidate(_ id: String) {
         lock.lock(); entries[id] = nil; lock.unlock()
@@ -65,17 +68,14 @@ final class Hls {
         let end = r.indexEnd.map { max($0, 1023) } ?? 16383
         let head = try await Self.fetch(r.url, rn: 0, from: 0, to: end, ua: r.userAgent)
         guard let (initEnd, raw) = Self.index(head), !raw.isEmpty else { throw HlsError(message: "audio sin índice") }
-        // En algunos audios la escala de tiempo del índice no coincide con la real y las duraciones
-        // salen el doble (o la mitad): se ajustan a la duración que da YouTube.
-        var segs = raw
+        // En algunos audios el reloj interno va al doble (o a la mitad) del real: el sonido va bien,
+        // pero los segundos que cuenta el reproductor no. Se guarda la proporción para corregirlos.
+        let segs = raw
         let total = raw.reduce(0) { $0 + $1.dur }
-        if let real = r.seconds, real > 1, total > 0, abs(total / real - 1) > 0.05 {
-            let k = real / total
-            segs = raw.map { Seg(off: $0.off, len: $0.len, dur: $0.dur * k) }
-            print("[musicola] duraciones corregidas x\(String(format: "%.2f", k))")
-        }
+        var scale = 1.0
+        if let real = r.seconds, real > 1, total > 0, abs(total / real - 1) > 0.05 { scale = real / total }
         lock.lock()
-        entries[id] = Entry(url: r.url, userAgent: r.userAgent, initEnd: initEnd, segs: segs, at: Date(), rn: 1)
+        entries[id] = Entry(url: r.url, userAgent: r.userAgent, initEnd: initEnd, segs: segs, at: Date(), rn: 1, scale: scale)
         if entries.count > 100 { entries.removeAll() }
         lock.unlock()
         // la cabecera ya está bajada

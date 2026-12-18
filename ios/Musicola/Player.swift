@@ -61,12 +61,13 @@ final class Player: ObservableObject {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.position = t.seconds.isFinite ? t.seconds : 0
+                self.position = t.seconds.isFinite ? t.seconds * self.timeScale : 0
                 if self.testHls, self.position > 75, !self.testPassed, let c = self.current { // prueba automática
                     self.testPassed = true
                     API.debug(["cancion": String(c.title.prefix(40)), "motor": "app iPhone", "prueba": "pasa del minuto: \(Int(self.position)) s"])
                 }
-                if let d = self.player.currentItem?.duration.seconds, d.isFinite, d > 0 {
+                if let raw = self.player.currentItem?.duration.seconds, raw.isFinite, raw > 0 {
+                    let d = raw * self.timeScale
                     // si el audio dice algo muy distinto de la duración conocida de la canción, manda la conocida
                     if let known = self.current?.duration, known > 1, abs(d / known - 1) > 0.1 { self.duration = known }
                     else { self.duration = d }
@@ -207,6 +208,8 @@ final class Player: ObservableObject {
     }
     private var attempt: [String: Source] = [:]
     private var hlsRetried = Set<String>()
+    /// Corrección del reloj de algunos audios (ver Hls.scale)
+    private var timeScale = 1.0
     private var testPassed = false
     private var iphoneBlockedUntil = Date.distantPast // YouTube no da audio a este iPhone: al servidor directamente
     private let testHls = ProcessInfo.processInfo.arguments.contains("-testhls")
@@ -255,6 +258,7 @@ final class Player: ObservableObject {
             if source == .server { url = API.serverStream(t.id) }
             attempt[t.id] = source
             guard token == loadToken else { return }
+            timeScale = hls ? Hls.shared.scale(t.id) : 1
             if hls { headers = [:] } // la lista y los trozos los sirve la propia app
             let asset = AVURLAsset(url: url, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
             let item = AVPlayerItem(asset: asset)
@@ -262,7 +266,7 @@ final class Player: ObservableObject {
             timing = Timing(id: t.id, start: start, resolve: resolveMs, index: indexMs, source: source)
             observe(item, track: t, at: at)
             player.replaceCurrentItem(with: item)
-            if at > 1 { await player.seek(to: CMTime(seconds: at, preferredTimescale: 600)) }
+            if at > 1 { await player.seek(to: CMTime(seconds: at / timeScale, preferredTimescale: 600)) }
             guard token == loadToken else { return }
             if autoplay { player.playImmediately(atRate: 1); isPlaying = true }
             updateNowPlaying()
@@ -359,7 +363,7 @@ final class Player: ObservableObject {
 
     func seek(_ s: Double) {
         position = s
-        player.seek(to: CMTime(seconds: s, preferredTimescale: 600)) { [weak self] _ in
+        player.seek(to: CMTime(seconds: s / timeScale, preferredTimescale: 600)) { [weak self] _ in
             Task { @MainActor in self?.updateNowPlaying() }
         }
     }
