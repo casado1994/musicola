@@ -62,6 +62,10 @@ final class Player: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.position = t.seconds.isFinite ? t.seconds : 0
+                if self.testHls, self.position > 75, !self.testPassed, let c = self.current { // prueba automática
+                    self.testPassed = true
+                    API.debug(["cancion": String(c.title.prefix(40)), "motor": "app iPhone", "prueba": "pasa del minuto: \(Int(self.position)) s"])
+                }
                 if let d = self.player.currentItem?.duration.seconds, d.isFinite, d > 0 { self.duration = d }
             }
         }
@@ -198,6 +202,8 @@ final class Player: ObservableObject {
         var name: String { ["iphone-hls", "iphone-directo", "servidor-hls", "servidor"][rawValue] }
     }
     private var attempt: [String: Source] = [:]
+    private var hlsRetried = Set<String>()
+    private var testPassed = false
     private var iphoneBlockedUntil = Date.distantPast // YouTube no da audio a este iPhone: al servidor directamente
     private let testHls = ProcessInfo.processInfo.arguments.contains("-testhls")
     private struct Timing { var id: String; var start: Date; var resolve: Int?; var index: Int?; var source: Source; var reported = false }
@@ -245,8 +251,8 @@ final class Player: ObservableObject {
             if source == .server { url = API.serverStream(t.id) }
             attempt[t.id] = source
             guard token == loadToken else { return }
+            if hls { headers = [:] } // la lista y los trozos los sirve la propia app
             let asset = AVURLAsset(url: url, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
-            if hls { asset.resourceLoader.setDelegate(Hls.shared, queue: Hls.shared.queue) }
             let item = AVPlayerItem(asset: asset)
             item.preferredForwardBufferDuration = 30
             timing = Timing(id: t.id, start: start, resolve: resolveMs, index: indexMs, source: source)
@@ -271,6 +277,11 @@ final class Player: ObservableObject {
         guard current?.id == t.id else { return }
         let cur = attempt[t.id] ?? .hls
         report(t, extra: ["fallo": "\(cur.name): \(reason)"])
+        if cur == .hls && !hlsRetried.contains(t.id) { // un segundo intento (p. ej. tras volver de segundo plano)
+            hlsRetried.insert(t.id)
+            load(t, autoplay: true, at: position, from: .hls)
+            return
+        }
         if cur == .hls { Hls.shared.invalidate(t.id) }
         if cur == .direct { Task { await Resolver.shared.invalidate(t.id) } }
         guard let next = Source(rawValue: cur.rawValue + 1) else {

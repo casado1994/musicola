@@ -1,82 +1,178 @@
 import AVFoundation
+import Network
 
-/// Arranque rápido del audio en el iPhone.
+/// Arranque rápido y reproducción completa del audio en el iPhone.
 ///
-/// El reproductor de Apple (el mismo que usa Safari), con el audio de YouTube, recorre TODOS los
-/// fragmentos del archivo antes de empezar a sonar. Con HLS, su formato nativo, empieza en cuanto
-/// tiene el primer fragmento. Igual que hace el servidor para Safari, aquí se lee el índice
-/// ("sidx") que YouTube pone al principio del archivo y se fabrica una lista HLS que apunta
-/// directamente a YouTube por rangos de bytes. Todo desde el iPhone: el servidor no interviene.
-final class Hls: NSObject, AVAssetResourceLoaderDelegate {
+/// 1. El reproductor de Apple, con el audio de YouTube, recorre TODO el archivo antes de sonar.
+///    Con HLS (su formato nativo) empieza con el primer trozo. Se lee el índice ("sidx") del
+///    archivo y se fabrica una lista HLS de trozos de ~10 s.
+/// 2. YouTube corta el audio a ~1 MB (un minuto) si se pide como lo pide el reproductor de Apple.
+///    El APK lo pide como las apps de YouTube: POST con cuerpo "x\0", número de petición (&rn=) y
+///    rango. El reproductor de Apple no sabe hacerlo, así que la app lleva un pequeño servidor
+///    local (127.0.0.1) que pide cada trozo a YouTube de esa forma y se lo entrega al reproductor.
+/// Todo pasa dentro del iPhone: el servidor de Musicola no interviene.
+final class Hls {
     static let shared = Hls()
-    static let scheme = "musicolahls"
-    let queue = DispatchQueue(label: "musicola.hls")
+
+    struct Seg { let off: Int; let len: Int; let dur: Double }
+    private struct Entry {
+        var url: URL; var userAgent: String; var initEnd: Int; var segs: [Seg]; var at: Date; var rn = 0
+    }
 
     private let lock = NSLock()
-    private var lists: [String: (data: Data, at: Date)] = [:]
-    private var inflight: [String: Task<URL, Error>] = [:]
+    private var entries: [String: Entry] = [:]
+    private var inflight: [String: Task<Void, Error>] = [:]
+    private var chunks: [String: Data] = [:]     // trozos ya bajados (clave "id/off")
+    private var chunkOrder: [String] = []
+    private var chunkTasks: [String: Task<Data, Error>] = [:]
 
     struct HlsError: LocalizedError {
         let message: String
         var errorDescription: String? { message }
     }
 
-    func url(_ id: String) -> URL { URL(string: "\(Self.scheme)://lista/\(id).m3u8")! }
-
-    private func cached(_ id: String) -> Data? {
-        lock.lock(); defer { lock.unlock() }
-        guard let e = lists[id], Date().timeIntervalSince(e.at) < 4 * 3600 else { return nil }
-        return e.data
-    }
-
     func invalidate(_ id: String) {
-        lock.lock(); lists[id] = nil; lock.unlock()
+        lock.lock(); entries[id] = nil; lock.unlock()
     }
 
-    /// Prepara la lista HLS de una canción ya resuelta. Devuelve la dirección para el reproductor.
+    private func entry(_ id: String) -> Entry? {
+        lock.lock(); defer { lock.unlock() }
+        guard let e = entries[id], Date().timeIntervalSince(e.at) < 4 * 3600 else { return nil }
+        return e
+    }
+
+    /// Prepara la canción (índice + primer trozo) y devuelve la dirección de su lista HLS local.
     @MainActor
     func prepare(_ id: String, _ r: Resolver.Resolved) async throws -> URL {
-        if cached(id) != nil { return url(id) }
-        if let t = inflight[id] { return try await t.value }
-        let t = Task<URL, Error> {
-            let data = try await Self.build(r)
-            self.lock.lock()
-            self.lists[id] = (data, Date())
-            if self.lists.count > 100 { self.lists.removeAll() }
-            self.lock.unlock()
-            return self.url(id)
+        let base = try await LocalServer.shared.base()
+        if entry(id) == nil {
+            if let t = inflight[id] { try await t.value } else {
+                let t = Task { try await self.build(id, r) }
+                inflight[id] = t
+                defer { inflight[id] = nil }
+                try await t.value
+            }
         }
-        inflight[id] = t
-        defer { inflight[id] = nil }
-        return try await t.value
+        // el primer trozo, ya en memoria: así suena al instante
+        if let e = entry(id), let first = e.segs.first {
+            _ = try? await chunk(id, off: 0, len: e.initEnd)
+            _ = try? await chunk(id, off: first.off, len: first.len)
+        }
+        return base.appendingPathComponent("p/\(id).m3u8")
     }
 
-    private static func build(_ r: Resolver.Resolved) async throws -> Data {
+    private func build(_ id: String, _ r: Resolver.Resolved) async throws {
         let end = r.indexEnd.map { max($0, 1023) } ?? 16383
-        var req = URLRequest(url: r.url)
-        req.setValue("bytes=0-\(end)", forHTTPHeaderField: "Range")
-        req.setValue(r.userAgent, forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 8
-        req.httpShouldHandleCookies = false
-        let (head, resp) = try await API.session.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 206 || code == 200 else { throw HlsError(message: "índice: YouTube respondió \(code)") }
-        guard let (initEnd, segs) = index(head), !segs.isEmpty else { throw HlsError(message: "audio sin índice") }
-        let u = r.url.absoluteString
+        let head = try await Self.fetch(r.url, rn: 0, from: 0, to: end, ua: r.userAgent)
+        guard let (initEnd, segs) = Self.index(head), !segs.isEmpty else { throw HlsError(message: "audio sin índice") }
+        lock.lock()
+        entries[id] = Entry(url: r.url, userAgent: r.userAgent, initEnd: initEnd, segs: segs, at: Date(), rn: 1)
+        if entries.count > 100 { entries.removeAll() }
+        lock.unlock()
+        // la cabecera ya está bajada
+        store("\(id)/0", head.prefix(initEnd))
+    }
+
+    /// Lista HLS (con direcciones relativas al servidor local)
+    func playlist(_ id: String) -> Data? {
+        guard let e = entry(id) else { return nil }
         var lines = [
             "#EXTM3U", "#EXT-X-VERSION:7",
-            "#EXT-X-TARGETDURATION:\(Int((segs.map(\.dur).max() ?? 10).rounded(.up)))",
+            "#EXT-X-TARGETDURATION:\(Int((e.segs.map(\.dur).max() ?? 10).rounded(.up)))",
             "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-INDEPENDENT-SEGMENTS",
-            "#EXT-X-MAP:URI=\"\(u)\",BYTERANGE=\"\(initEnd)@0\"",
+            "#EXT-X-MAP:URI=\"/s/\(id)/0/\(e.initEnd)\"",
         ]
-        for s in segs {
-            lines += [String(format: "#EXTINF:%.3f,", s.dur), "#EXT-X-BYTERANGE:\(s.len)@\(s.off)", u]
+        for s in e.segs {
+            lines += [String(format: "#EXTINF:%.3f,", s.dur), "/s/\(id)/\(s.off)/\(s.len)"]
         }
         lines.append("#EXT-X-ENDLIST")
         return Data((lines.joined(separator: "\n") + "\n").utf8)
     }
 
-    struct Seg { let off: Int; let len: Int; let dur: Double }
+    /// Un trozo del audio: de memoria si ya está; si no, se pide a YouTube como el APK.
+    /// Al servir uno se adelanta el siguiente.
+    func chunk(_ id: String, off: Int, len: Int) async throws -> Data {
+        let key = "\(id)/\(off)"
+        let task: Task<Data, Error>
+        lock.lock()
+        if let d = chunks[key], d.count >= len { lock.unlock(); prefetchAfter(id, off: off); return d.prefix(len) }
+        if let t = chunkTasks[key] { task = t } else {
+            task = Task { try await self.download(id, off: off, len: len) }
+            chunkTasks[key] = task
+        }
+        lock.unlock()
+        defer { lock.lock(); chunkTasks[key] = nil; lock.unlock() }
+        let d = try await task.value
+        store(key, d)
+        prefetchAfter(id, off: off)
+        return d
+    }
+
+    private func prefetchAfter(_ id: String, off: Int) {
+        guard let e = entry(id) else { return }
+        let next = e.segs.first(where: { $0.off > off })
+        guard let n = next else { return }
+        let key = "\(id)/\(n.off)"
+        lock.lock()
+        let have = chunks[key] != nil || chunkTasks[key] != nil
+        lock.unlock()
+        if !have { Task.detached(priority: .utility) { _ = try? await self.chunk(id, off: n.off, len: n.len) } }
+    }
+
+    private func download(_ id: String, off: Int, len: Int) async throws -> Data {
+        for attempt in 0..<3 {
+            guard var e = entry(id) else { throw HlsError(message: "canción caducada") }
+            lock.lock(); e.rn = (entries[id]?.rn ?? 1) + 1; entries[id]?.rn = e.rn; lock.unlock()
+            do {
+                let d = try await Self.fetch(e.url, rn: e.rn, from: off, to: off + len - 1, ua: e.userAgent)
+                if d.count >= len || d.count > 0 && attempt == 2 { return d }
+                throw HlsError(message: "trozo incompleto (\(d.count) de \(len))")
+            } catch {
+                print("[musicola] trozo \(off) intento \(attempt): \(error.localizedDescription)")
+                // Dirección caducada o rechazada: se pide otra (mismo archivo, mismos bytes)
+                if attempt >= 0, let r = try? await Self.reresolve(id) {
+                    lock.lock(); entries[id]?.url = r.url; entries[id]?.userAgent = r.userAgent; lock.unlock()
+                }
+            }
+        }
+        throw HlsError(message: "YouTube no entrega el audio")
+    }
+
+    private static func reresolve(_ id: String) async throws -> Resolver.Resolved {
+        await Resolver.shared.invalidate(id)
+        return try await Resolver.shared.resolve(id)
+    }
+
+    private func store(_ key: String, _ d: Data) {
+        lock.lock(); defer { lock.unlock() }
+        if chunks[key] == nil { chunkOrder.append(key) }
+        chunks[key] = Data(d)
+        while chunkOrder.count > 80 { chunks[chunkOrder.removeFirst()] = nil } // ~12 MB como mucho
+    }
+
+    /// Petición a YouTube igual que el APK (YoutubeHttpDataSource de NewPipe)
+    static func fetch(_ url: URL, rn: Int, from: Int, to: Int, ua: String) async throws -> Data {
+        var s = url.absoluteString
+        if url.host?.contains("googlevideo") == true, !s.contains("&rn=") { s += "&rn=\(rn)" }
+        var req = URLRequest(url: URL(string: s)!)
+        if url.host?.contains("googlevideo") == true { // las apps de YouTube piden el audio con POST
+            req.httpMethod = "POST"
+            req.httpBody = Data([0x78, 0])
+        }
+        req.setValue("bytes=\(from)-\(to)", forHTTPHeaderField: "Range")
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        req.timeoutInterval = 12
+        req.httpShouldHandleCookies = false
+        let (d, resp) = try await API.session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 206 || code == 200 else { throw HlsError(message: "YouTube respondió \(code)") }
+        if code == 200 && from > 0 { // ignoró el rango: se recorta
+            guard d.count > from else { throw HlsError(message: "rango ignorado") }
+            return d.subdata(in: from..<min(d.count, to + 1))
+        }
+        return d
+    }
 
     /// (fin de la cabecera, fragmentos) a partir del índice sidx; nil si el archivo no lo tiene.
     static func index(_ d: Data) -> (Int, [Seg])? {
@@ -117,18 +213,119 @@ final class Hls: NSObject, AVAssetResourceLoaderDelegate {
         }
         return nil
     }
+}
 
-    // El reproductor pide la lista por "musicolahls://": se la damos desde memoria.
-    func resourceLoader(_ loader: AVAssetResourceLoader,
-                        shouldWaitForLoadingOfRequestedResource req: AVAssetResourceLoadingRequest) -> Bool {
-        guard let u = req.request.url, u.scheme == Self.scheme else { return false }
-        let id = u.deletingPathExtension().lastPathComponent
-        guard let data = cached(id) else {
-            req.finishLoading(with: HlsError(message: "lista caducada"))
-            return true
+/// Servidor HTTP mínimo en 127.0.0.1 (solo accesible desde el propio iPhone) que entrega al
+/// reproductor la lista HLS y los trozos de audio.
+final class LocalServer {
+    static let shared = LocalServer()
+    private let queue = DispatchQueue(label: "musicola.local")
+    private var listener: NWListener?
+    private var port: UInt16 = 0
+    private var waiters: [CheckedContinuation<UInt16, Error>] = []
+
+    /// Dirección base (arranca el servidor si hace falta, p. ej. tras volver de segundo plano)
+    func base() async throws -> URL {
+        let p: UInt16 = try await withCheckedThrowingContinuation { c in
+            queue.async {
+                if let l = self.listener, l.state == .ready, self.port != 0 { c.resume(returning: self.port); return }
+                self.waiters.append(c)
+                if self.listener == nil { self.start() }
+            }
         }
-        req.dataRequest?.respond(with: data)
-        req.finishLoading()
-        return true
+        return URL(string: "http://127.0.0.1:\(p)")!
+    }
+
+    private func start() {
+        do {
+            let params = NWParameters.tcp
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+            params.allowLocalEndpointReuse = true
+            let l = try NWListener(using: params)
+            l.newConnectionHandler = { [weak self] c in self?.handle(c) }
+            l.stateUpdateHandler = { [weak self] st in
+                guard let self else { return }
+                switch st {
+                case .ready:
+                    self.port = l.port?.rawValue ?? 0
+                    self.waiters.forEach { $0.resume(returning: self.port) }
+                    self.waiters = []
+                case .failed(let e):
+                    print("[musicola] servidor local: \(e)")
+                    self.listener?.cancel(); self.listener = nil; self.port = 0
+                    self.waiters.forEach { $0.resume(throwing: e) }
+                    self.waiters = []
+                case .cancelled:
+                    if self.listener === l { self.listener = nil; self.port = 0 }
+                default: break
+                }
+            }
+            listener = l
+            l.start(queue: queue)
+        } catch {
+            waiters.forEach { $0.resume(throwing: error) }
+            waiters = []
+        }
+    }
+
+    private func handle(_ c: NWConnection) {
+        c.start(queue: queue)
+        receive(c, Data())
+    }
+
+    private func receive(_ c: NWConnection, _ buf: Data) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, done, err in
+            guard let self else { return }
+            var b = buf
+            if let data { b.append(data) }
+            if let r = b.range(of: Data("\r\n\r\n".utf8)) {
+                let head = String(decoding: b[..<r.lowerBound], as: UTF8.self)
+                Task { await self.respond(c, head) }
+            } else if done || err != nil || b.count > 65536 {
+                c.cancel()
+            } else {
+                self.receive(c, b)
+            }
+        }
+    }
+
+    private func respond(_ c: NWConnection, _ head: String) async {
+        let lines = head.components(separatedBy: "\r\n")
+        let parts = (lines.first ?? "").split(separator: " ")
+        let path = parts.count > 1 ? String(parts[1]) : "/"
+        var range: (Int, Int?)?
+        for l in lines.dropFirst() where l.lowercased().hasPrefix("range:") {
+            let v = l.split(separator: "=").last.map(String.init) ?? ""
+            let ab = v.split(separator: "-", omittingEmptySubsequences: false)
+            if let a = Int(ab.first ?? "") { range = (a, ab.count > 1 ? Int(ab[1]) : nil) }
+        }
+        let seg = path.split(separator: "/").map(String.init)
+        var body: Data?
+        var type = "audio/mp4"
+        if seg.count == 2, seg[0] == "p", seg[1].hasSuffix(".m3u8") {
+            body = Hls.shared.playlist(String(seg[1].dropLast(5)))
+            type = "application/vnd.apple.mpegurl"
+        } else if seg.count == 4, seg[0] == "s", let off = Int(seg[2]), let len = Int(seg[3]) {
+            body = try? await Hls.shared.chunk(seg[1], off: off, len: len)
+        }
+        guard let full = body else {
+            send(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", nil)
+            return
+        }
+        if let (a, b) = range, a < full.count {
+            let end = min(b ?? full.count - 1, full.count - 1)
+            let part = full.subdata(in: a..<end + 1)
+            send(c, "HTTP/1.1 206 Partial Content\r\nContent-Type: \(type)\r\nContent-Length: \(part.count)\r\n" +
+                 "Content-Range: bytes \(a)-\(end)/\(full.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", part)
+        } else {
+            send(c, "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\nContent-Length: \(full.count)\r\n" +
+                 "Accept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", full)
+        }
+    }
+
+    private func send(_ c: NWConnection, _ header: String, _ body: Data?) {
+        var d = Data(header.utf8)
+        if let body { d.append(body) }
+        c.send(content: d, completion: .contentProcessed { _ in c.cancel() })
     }
 }

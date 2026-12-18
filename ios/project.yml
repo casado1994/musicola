@@ -32,6 +32,8 @@ targets:
         UILaunchScreen:
           UIColorName: ""
         UIBackgroundModes: [audio]
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         UIRequiresFullScreen: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

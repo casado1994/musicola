@@ -37,7 +37,7 @@ enum DemoData {
         if ProcessInfo.processInfo.arguments.contains("-autoplay") || ProcessInfo.processInfo.arguments.contains("-testhls") {
             p.queue = tracks
             p.playIndex(0)
-            Task { try? await Task.sleep(nanoseconds: 15_000_000_000); p.next() }
+            if !ProcessInfo.processInfo.arguments.contains("-testhls") { Task { try? await Task.sleep(nanoseconds: 15_000_000_000); p.next() } }
         }
     }
 }
