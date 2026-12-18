@@ -92,9 +92,35 @@ actor Resolver {
         return res
     }
 
+    // Identificador de visitante de YouTube (como hace NewPipe en el APK): sin él, YouTube suele
+    // pedir «demuestra que no eres un bot». Se pide una vez y se reutiliza unas horas.
+    private static var visitor: (data: String, at: Date)?
+    private static func visitorData(_ c: Client) async -> String? {
+        if let v = visitor, Date().timeIntervalSince(v.at) < 6 * 3600 { return v.data }
+        var client: [String: Any] = ["clientName": c.name, "clientVersion": c.version, "hl": "es", "gl": "ES"]
+        c.extra.forEach { client[$0.key] = $0.value }
+        var req = URLRequest(url: URL(string: "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")!)
+        req.httpMethod = "POST"
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["context": ["client": client]])
+        req.timeoutInterval = 4
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(c.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(String(c.id), forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue(c.version, forHTTPHeaderField: "X-YouTube-Client-Version")
+        req.httpShouldHandleCookies = false
+        guard let (data, _) = try? await API.session.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let v = (json["responseContext"] as? [String: Any])?["visitorData"] as? String, !v.isEmpty else { return nil }
+        visitor = (v, Date())
+        return v
+    }
+    static func forgetVisitor() { visitor = nil }
+
     private static func request(_ id: String, _ c: Client) async throws -> (URL, Int?) {
         var client: [String: Any] = ["clientName": c.name, "clientVersion": c.version, "hl": "es", "gl": "ES"]
         c.extra.forEach { client[$0.key] = $0.value }
+        let vd = await visitorData(c)
+        if let vd { client["visitorData"] = vd }
         let body: [String: Any] = [
             "context": ["client": client],
             "videoId": id, "contentCheckOk": true, "racyCheckOk": true,
@@ -109,6 +135,7 @@ actor Resolver {
         req.setValue(String(c.id), forHTTPHeaderField: "X-YouTube-Client-Name")
         req.setValue(c.version, forHTTPHeaderField: "X-YouTube-Client-Version")
         req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+        if let vd { req.setValue(vd, forHTTPHeaderField: "X-Goog-Visitor-Id") }
         req.httpShouldHandleCookies = false
         let (data, resp) = try await API.session.data(for: req)
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
@@ -117,6 +144,7 @@ actor Resolver {
         }
         let status = json["playabilityStatus"] as? [String: Any]
         if (status?["status"] as? String) != "OK" {
+            if (status?["status"] as? String) == "LOGIN_REQUIRED" { forgetVisitor() } // otro identificador la próxima vez
             throw ResolveError(message: (status?["reason"] as? String) ?? "vídeo no reproducible")
         }
         let formats = ((json["streamingData"] as? [String: Any])?["adaptiveFormats"] as? [[String: Any]]) ?? []
