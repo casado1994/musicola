@@ -514,18 +514,13 @@ struct YtPlaylistView: View {
         Group {
             if let d = data {
                 List {
-                    HStack(spacing: 10) {
-                        Button { p.play(d.tracks) } label: { Label("Reproducir", systemImage: "play.fill") }
-                            .buttonStyle(.borderedProminent)
-                        Button { p.play(d.tracks, shuffled: true) } label: { Label("Aleatorio", systemImage: "shuffle") }
-                            .buttonStyle(.bordered)
-                        Spacer()
-                        Button {
-                            p.createPlaylist(title, tracks: d.tracks)
-                            p.toast = "Lista «\(title)» guardada"
-                        } label: { Image(systemName: "plus.circle") }.buttonStyle(.bordered)
-                    }
-                    .listRowSeparator(.hidden)
+                    ListHeader(image: URL(string: list.thumb ?? "") ?? d.tracks.first?.thumbURL, title: title,
+                               subtitle: [d.author ?? list.author, "\(d.tracks.count) canciones"].compactMap { $0 }.joined(separator: " · "),
+                               onPlay: { p.play(d.tracks) }, onShuffle: { p.play(d.tracks, shuffled: true) },
+                               onSave: {
+                                   p.createPlaylist(title, tracks: d.tracks)
+                                   p.toast = "Lista «\(title)» guardada en Listas"
+                               })
                     ForEach(Array(d.tracks.enumerated()), id: \.offset) { i, t in
                         TrackRow(track: t, playing: p.current?.id == t.id) { p.play(d.tracks, at: i) }
                     }
@@ -536,7 +531,7 @@ struct YtPlaylistView: View {
                 ProgressView()
             }
         }
-        .navigationTitle(title)
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .task {
             guard data == nil else { return }
@@ -580,10 +575,8 @@ struct FavoritesView: View {
     var body: some View {
         List {
             if !p.favs.isEmpty {
-                HStack(spacing: 10) {
-                    Button { p.play(p.favs) } label: { Label("Reproducir", systemImage: "play.fill") }.buttonStyle(.borderedProminent)
-                    Button { p.play(p.favs, shuffled: true) } label: { Label("Aleatorio", systemImage: "shuffle") }.buttonStyle(.bordered)
-                }.listRowSeparator(.hidden)
+                PlayButtons(onPlay: { p.play(p.favs) }, onShuffle: { p.play(p.favs, shuffled: true) })
+                    .listRowSeparator(.hidden)
             }
             ForEach(Array(p.favs.enumerated()), id: \.offset) { i, t in
                 TrackRow(track: t, playing: p.current?.id == t.id) { p.play(p.favs, at: i) }
@@ -643,10 +636,8 @@ struct PlaylistView: View {
         let pl = p.playlists.first { $0.id == pid }
         List {
             if let pl, !pl.tracks.isEmpty {
-                HStack(spacing: 10) {
-                    Button { p.play(pl.tracks) } label: { Label("Reproducir", systemImage: "play.fill") }.buttonStyle(.borderedProminent)
-                    Button { p.play(pl.tracks, shuffled: true) } label: { Label("Aleatorio", systemImage: "shuffle") }.buttonStyle(.bordered)
-                }.listRowSeparator(.hidden)
+                ListHeader(image: pl.tracks.first?.thumbURL, title: pl.name, subtitle: "\(pl.tracks.count) canciones",
+                           onPlay: { p.play(pl.tracks) }, onShuffle: { p.play(pl.tracks, shuffled: true) }, onSave: nil)
             }
             if let pl {
                 ForEach(Array(pl.tracks.enumerated()), id: \.offset) { i, t in
@@ -658,7 +649,7 @@ struct PlaylistView: View {
         }
         .listStyle(.plain)
         .overlay { if pl?.tracks.isEmpty == true { Text("Lista vacía: añade canciones desde el menú ⋯").foregroundStyle(.secondary) } }
-        .navigationTitle(pl?.name ?? "")
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { EditButton() }
@@ -712,5 +703,74 @@ struct AddToListSheet: View {
             .toolbar { Button("Cerrar") { dismiss() } }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Cabecera de listas y botones Reproducir / Aleatorio
+
+/// Botones que no se parten ni se descuadran aunque el texto del iPhone esté en tamaño grande.
+struct PlayButtons: View {
+    let onPlay: () -> Void
+    let onShuffle: () -> Void
+    var onSave: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 10) {
+            pill("Reproducir", icon: "play.fill", filled: true, action: onPlay)
+            pill("Aleatorio", icon: "shuffle", filled: false, action: onShuffle)
+            if let onSave {
+                Button(action: onSave) {
+                    Image(systemName: "plus").font(.system(size: 18, weight: .semibold))
+                        .frame(width: 46, height: 46)
+                        .background(Color.white.opacity(0.1), in: Circle())
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Guardar en tus listas")
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func pill(_ text: String, icon: String, filled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                Text(text).lineLimit(1).minimumScaleFactor(0.6)
+            }
+            .font(.system(size: 16, weight: .semibold))
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .padding(.horizontal, 8)
+            .foregroundStyle(filled ? Color.black : accent)
+            .background(filled ? accent : accent.opacity(0.15), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct ListHeader: View {
+    let image: URL?
+    let title: String
+    let subtitle: String
+    let onPlay: () -> Void
+    let onShuffle: () -> Void
+    let onSave: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 14) {
+                Thumb(url: image, size: 96)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.title3.bold()).lineLimit(3).minimumScaleFactor(0.8)
+                    if !subtitle.isEmpty {
+                        Text(subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            PlayButtons(onPlay: onPlay, onShuffle: onShuffle, onSave: onSave)
+        }
+        .padding(.vertical, 6)
+        .listRowSeparator(.hidden)
     }
 }
