@@ -17,12 +17,26 @@ final class Player: ObservableObject {
     final class Clock: ObservableObject {
         @Published var position: Double = 0
         @Published var duration: Double = 0
+        /// 1 mientras suena de verdad, 0 en pausa o cargando
+        @Published var rate: Double = 0
+        /// Cuándo se tomó `position`: la barra avanza sola desde ahí, fotograma a fotograma
+        var stamp = Date()
+        /// Posición en este instante (como hace la pantalla de bloqueo)
+        func now(_ at: Date = Date()) -> Double {
+            let p = position + at.timeIntervalSince(stamp) * rate
+            return duration > 0 ? min(max(p, 0), duration) : max(p, 0)
+        }
     }
     let clock = Clock()
     var position: Double {
         get { clock.position }
-        set { if abs(clock.position - newValue) > 0.01 { clock.position = newValue } }
+        set {
+            clock.stamp = Date()
+            if abs(clock.position - newValue) > 0.01 { clock.position = newValue }
+        }
     }
+    /// Mientras el reproductor hace un salto, no se hace caso a las posiciones viejas que aún da
+    private var seeking = false
     var duration: Double {
         get { clock.duration }
         set { if clock.duration != newValue { clock.duration = newValue } }
@@ -76,9 +90,10 @@ final class Player: ObservableObject {
                     self.duration = raw * self.timeScale
                 }
                 // durante la carga el reproductor aún da 0: no se pisa la posición de partida
-                if self.player.currentItem?.status == .readyToPlay {
+                if self.player.currentItem?.status == .readyToPlay, !self.seeking {
                     self.position = t.seconds.isFinite ? t.seconds * self.timeScale : 0
                 }
+                self.syncRate()
                 self.syncNowPlayingIfNeeded()
                 // Red de seguridad: si el contador llega al final y el reproductor sigue «sonando»
                 // (pasa en algunos audios tras mover la barra), se da la canción por terminada.
@@ -376,6 +391,7 @@ final class Player: ObservableObject {
                 }
                 let playing = p.timeControlStatus != .paused
                 if playing != self.isPlaying { self.isPlaying = playing; self.updateNowPlaying() }
+                self.syncRate()
             }
         })
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
@@ -403,10 +419,25 @@ final class Player: ObservableObject {
     func togglePlay() { isPlaying ? pause() : play() }
 
     func seek(_ s: Double) {
+        seeking = true
         position = s
-        player.seek(to: CMTime(seconds: s / timeScale, preferredTimescale: 600)) { [weak self] _ in
-            Task { @MainActor in self?.updateNowPlaying() }
+        player.seek(to: CMTime(seconds: s / timeScale, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.seeking = false
+                let t = self.player.currentTime().seconds
+                if t.isFinite { self.position = t * self.timeScale }
+                self.syncRate()
+                self.updateNowPlaying()
+            }
         }
+    }
+
+    /// Ritmo de la barra: avanza solo si de verdad suena
+    private func syncRate() {
+        let r = (player.timeControlStatus == .playing && !seeking) ? 1.0 : 0.0
+        if r != clock.rate { position = clock.now(); clock.rate = r }
     }
 
     func next(auto: Bool = false) {

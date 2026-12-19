@@ -162,11 +162,14 @@ struct FullPlayerView: View {
 struct ProgressLine: View {
     @ObservedObject var clock = Player.shared.clock
     var body: some View {
-        GeometryReader { g in
-            let frac = clock.duration > 0 ? min(1, clock.position / clock.duration) : 0
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.12))
-                Capsule().fill(Color.white).frame(width: g.size.width * frac)
+        // Se dibuja en cada fotograma mientras suena: avanza fluida, como en la pantalla de bloqueo
+        TimelineView(.animation(paused: clock.rate == 0)) { tl in
+            GeometryReader { g in
+                let frac = clock.duration > 0 ? min(1, clock.now(tl.date) / clock.duration) : 0
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.12))
+                    Capsule().fill(Color.white).frame(width: g.size.width * frac)
+                }
             }
         }
     }
@@ -178,20 +181,23 @@ struct SeekBar: View {
     @State private var dragValue: Double = 0
     var body: some View {
         let dur = max(clock.duration, 1)
-        VStack(spacing: 10) {
-            Slider(value: Binding(get: { dragging ? dragValue : min(clock.position, dur) },
-                                  set: { dragValue = $0 }),
-                   in: 0...dur, onEditingChanged: { editing in
-                       if editing { dragging = true; dragValue = clock.position }
-                       else { Player.shared.seek(dragValue); dragging = false }
-                   })
-                .tint(.white)
-            HStack {
-                Text(fmtTime(dragging ? dragValue : clock.position))
-                Spacer()
-                Text(fmtTime(clock.duration))
+        TimelineView(.animation(paused: clock.rate == 0 || dragging)) { tl in
+            let pos = dragging ? dragValue : min(clock.now(tl.date), dur)
+            VStack(spacing: 10) {
+                Slider(value: Binding(get: { pos }, set: { dragValue = $0 }),
+                       in: 0...dur, onEditingChanged: { editing in
+                           if editing { dragging = true; dragValue = clock.now() }
+                           else { Player.shared.seek(dragValue); dragging = false }
+                       })
+                    .tint(.white)
+                HStack {
+                    Text(fmtTime(pos))
+                    Spacer()
+                    Text(fmtTime(clock.duration))
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                .monospacedDigit()
             }
-            .font(.caption).foregroundStyle(.secondary)
         }
     }
 }
