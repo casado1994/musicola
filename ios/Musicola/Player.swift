@@ -61,16 +61,23 @@ final class Player: ObservableObject {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.position = t.seconds.isFinite ? t.seconds * self.timeScale : 0
                 if self.testHls, self.position > 75, !self.testPassed, let c = self.current { // prueba automática
                     self.testPassed = true
                     API.debug(["cancion": String(c.title.prefix(40)), "motor": "app iPhone", "prueba": "pasa del minuto: \(Int(self.position)) s"])
                 }
                 if let raw = self.player.currentItem?.duration.seconds, raw.isFinite, raw > 0 {
-                    let d = raw * self.timeScale
-                    // si el audio dice algo muy distinto de la duración conocida de la canción, manda la conocida
-                    if let known = self.current?.duration, known > 1, abs(d / known - 1) > 0.1 { self.duration = known }
-                    else { self.duration = d }
+                    // Algunos audios llevan el reloj al doble (o a la mitad), venga de donde venga:
+                    // si su duración no cuadra con la real de la canción, se corrige el reloj entero
+                    // (posición, duración y saltos), no solo el número del final.
+                    if let known = self.current?.duration, known > 1, abs(raw * self.timeScale / known - 1) > 0.05 {
+                        let k = known / raw
+                        if abs(k - 1) > 0.05 { self.timeScale = k } else { self.timeScale = 1 }
+                    }
+                    self.duration = raw * self.timeScale
+                }
+                // durante la carga el reproductor aún da 0: no se pisa la posición de partida
+                if self.player.currentItem?.status == .readyToPlay {
+                    self.position = t.seconds.isFinite ? t.seconds * self.timeScale : 0
                 }
                 // Red de seguridad: si el contador llega al final y el reproductor sigue «sonando»
                 // (pasa en algunos audios tras mover la barra), se da la canción por terminada.
@@ -229,6 +236,10 @@ final class Player: ObservableObject {
         loadToken = token
         isLoading = true
         player.pause()
+        // Contador a cero (o donde toque) desde el primer momento, no el de la canción anterior
+        position = at
+        duration = t.duration ?? 0
+        if from == nil { timeScale = 1 }
         Task {
             var source = from ?? attempt[t.id] ?? (Date() < iphoneBlockedUntil ? .serverHls : .hls)
             let start = Date()
