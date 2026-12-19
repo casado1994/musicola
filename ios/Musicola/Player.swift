@@ -72,6 +72,13 @@ final class Player: ObservableObject {
                     if let known = self.current?.duration, known > 1, abs(d / known - 1) > 0.1 { self.duration = known }
                     else { self.duration = d }
                 }
+                // Red de seguridad: si el contador llega al final y el reproductor sigue «sonando»
+                // (pasa en algunos audios tras mover la barra), se da la canción por terminada.
+                if self.duration > 1, self.position >= self.duration - 0.3, self.player.rate > 0,
+                   let item = self.player.currentItem, item !== self.endedItem {
+                    self.endedItem = item
+                    self.trackEnded()
+                }
             }
         }
         setupSession()
@@ -210,6 +217,7 @@ final class Player: ObservableObject {
     private var hlsRetried = Set<String>()
     /// Corrección del reloj de algunos audios (ver Hls.scale)
     private var timeScale = 1.0
+    private weak var endedItem: AVPlayerItem?
     private var testPassed = false
     private var iphoneBlockedUntil = Date.distantPast // YouTube no da audio a este iPhone: al servidor directamente
     private let testHls = ProcessInfo.processInfo.arguments.contains("-testhls")
@@ -343,12 +351,17 @@ final class Player: ObservableObject {
             }
         })
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.trackEnded() }
+            MainActor.assumeIsolated {
+                guard let self, self.endedItem !== item else { return } // ya se dio por terminada
+                self.endedItem = item
+                self.trackEnded()
+            }
         }
     }
 
     private func trackEnded() {
         if repeatMode == 2 {
+            endedItem = nil
             seek(0); player.play(); return
         }
         next(auto: true)
