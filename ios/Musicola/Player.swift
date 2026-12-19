@@ -79,6 +79,7 @@ final class Player: ObservableObject {
                 if self.player.currentItem?.status == .readyToPlay {
                     self.position = t.seconds.isFinite ? t.seconds * self.timeScale : 0
                 }
+                self.syncNowPlayingIfNeeded()
                 // Red de seguridad: si el contador llega al final y el reproductor sigue «sonando»
                 // (pasa en algunos audios tras mover la barra), se da la canción por terminada.
                 if self.duration > 1, self.position >= self.duration - 0.3, self.player.rate > 0,
@@ -136,6 +137,20 @@ final class Player: ObservableObject {
     private var artworkFor: String?
     private var artwork: MPMediaItemArtwork?
 
+    /// Lo último que se dio a la pantalla de bloqueo (posición, ritmo, duración, cuándo): ella
+    /// cuenta sola a partir de ahí, así que se corrige si se separa de lo real.
+    private var np: (pos: Double, rate: Double, dur: Double, at: Date) = (0, 0, 0, .distantPast)
+    private var rateNow: Double { player.timeControlStatus == .playing ? 1.0 : 0.0 }
+
+    private func syncNowPlayingIfNeeded() {
+        guard current != nil else { return }
+        let expected = np.pos + Date().timeIntervalSince(np.at) * np.rate
+        let d = duration > 0 ? duration : (current?.duration ?? 0)
+        if abs(expected - position) > 1.5 || abs(d - np.dur) > 0.5 || rateNow != np.rate {
+            updateNowPlaying()
+        }
+    }
+
     func updateNowPlaying() {
         guard let t = current else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -145,11 +160,13 @@ final class Player: ObservableObject {
             MPMediaItemPropertyTitle: t.title,
             MPMediaItemPropertyArtist: t.channel,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            // solo avanza cuando de verdad suena (no mientras carga)
+            MPNowPlayingInfoPropertyPlaybackRate: rateNow,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         let d = duration > 0 ? duration : (t.duration ?? 0)
         if d > 0 { info[MPMediaItemPropertyPlaybackDuration] = d }
+        np = (position, rateNow, d, Date())
         if artworkFor == t.id, let a = artwork { info[MPMediaItemPropertyArtwork] = a }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
