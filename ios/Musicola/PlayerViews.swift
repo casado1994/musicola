@@ -175,29 +175,55 @@ struct ProgressLine: View {
     }
 }
 
+/// Barra como la de la pantalla de bloqueo de iOS: fina, redondeada y sin bolita; al tocarla
+/// se ensancha, se arrastra con el dedo y, debajo, tiempo pasado y tiempo restante (−).
 struct SeekBar: View {
     @ObservedObject var clock = Player.shared.clock
     @State private var dragging = false
     @State private var dragValue: Double = 0
+
     var body: some View {
         let dur = max(clock.duration, 1)
         TimelineView(.animation(paused: clock.rate == 0 || dragging)) { tl in
             let pos = dragging ? dragValue : min(clock.now(tl.date), dur)
-            VStack(spacing: 10) {
-                Slider(value: Binding(get: { pos }, set: { dragValue = $0 }),
-                       in: 0...dur, onEditingChanged: { editing in
-                           if editing { dragging = true; dragValue = clock.now() }
-                           else { Player.shared.seek(dragValue); dragging = false }
-                       })
-                    .tint(.white)
+            VStack(spacing: 8) {
+                GeometryReader { g in
+                    let w = g.size.width
+                    let frac = CGFloat(min(max(pos / dur, 0), 1))
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.22))
+                        Capsule().fill(Color.white.opacity(dragging ? 1 : 0.9))
+                            .frame(width: max(w * frac, dragging ? 12 : 7))
+                    }
+                    .frame(height: dragging ? 12 : 7)
+                    .frame(maxHeight: .infinity) // centrada en la zona táctil
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { v in
+                                if !dragging {
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) { dragging = true }
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                }
+                                dragValue = Double(min(max(v.location.x / w, 0), 1)) * dur
+                            }
+                            .onEnded { _ in
+                                Player.shared.seek(dragValue)
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { dragging = false }
+                            }
+                    )
+                }
+                .frame(height: 28)
                 HStack {
                     Text(fmtTime(pos))
                     Spacer()
-                    Text(fmtTime(clock.duration))
+                    Text("-" + fmtTime(max(clock.duration - pos, 0)))
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(dragging ? Color.white : Color.secondary)
                 .monospacedDigit()
             }
+            .scaleEffect(x: dragging ? 1.03 : 1, y: 1)
         }
     }
 }
