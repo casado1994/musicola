@@ -106,6 +106,7 @@ final class Player: ObservableObject {
         }
         setupSession()
         setupRemote()
+        startWatchdog()
         if let c = current { prepare(c.id) } // «Seguir escuchando» lista para sonar al momento
     }
 
@@ -267,12 +268,17 @@ final class Player: ObservableObject {
         let token = UUID()
         loadToken = token
         isLoading = true
+        if autoplay { userPaused = false }
+        wdStuck = 0; wdLast = -1
+        // Que iOS no duerma la app mientras prepara la siguiente (iPhone bloqueado, CarPlay)
+        let bg = UIApplication.shared.beginBackgroundTask(withName: "musicola-carga")
         player.pause()
         // Contador a cero (o donde toque) desde el primer momento, no el de la canción anterior
         position = at
         duration = t.duration ?? 0
         if from == nil { timeScale = 1 }
         Task {
+            defer { UIApplication.shared.endBackgroundTask(bg) }
             var source = from ?? attempt[t.id] ?? (Date() < iphoneBlockedUntil ? .serverHls : .hls)
             let start = Date()
             var url = API.serverStream(t.id)
@@ -412,10 +418,55 @@ final class Player: ObservableObject {
     }
 
     func play() {
+        userPaused = false
         if player.currentItem == nil, let t = current { load(t, autoplay: true, at: position); return }
         player.play(); isPlaying = true; updateNowPlaying()
     }
-    func pause() { player.pause(); isPlaying = false; updateNowPlaying() }
+    func pause() { userPaused = true; player.pause(); isPlaying = false; updateNowPlaying() }
+
+    // MARK: - Vigilante de fin de canción
+    // En algunos audios la lista de trozos dura más que el sonido: al acabar, el reproductor se
+    // queda esperando un trozo que no existe (barra parada, no pasa a la siguiente) o se para sin
+    // avisar. Esto pasa sobre todo con el iPhone bloqueado / en CarPlay. Cada segundo se mira:
+    private var userPaused = false
+    private var wdLast = -1.0
+    private var wdStuck = 0
+    private var watchdog: Timer?
+
+    private func startWatchdog() {
+        watchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkStuck() }
+        }
+        watchdog?.tolerance = 0.3
+    }
+
+    private func checkStuck() {
+        guard let item = player.currentItem, item !== endedItem, let t = current, !seeking else { wdStuck = 0; return }
+        let raw = player.currentTime().seconds
+        guard raw.isFinite else { return }
+        let pos = raw * timeScale
+        let left = duration > 0 ? duration - pos : .infinity
+        if player.rate > 0 {
+            // quiere sonar pero el tiempo no avanza
+            if abs(raw - wdLast) < 0.05 { wdStuck += 1 } else { wdStuck = 0; wdLast = raw }
+            if wdStuck >= 3 && left < 20 {
+                print("[musicola] atascada al final (\(Int(left)) s): siguiente")
+                endedItem = item; wdStuck = 0
+                trackEnded()
+            } else if wdStuck >= 12 && pos > 1 {
+                print("[musicola] atascada a mitad: se recarga")
+                wdStuck = 0
+                fallback(t, reason: "atascada en \(Int(pos)) s")
+            }
+        } else {
+            wdStuck = 0
+            // parada sola justo al final, sin aviso de fin y sin que la hayas pausado tú
+            if !userPaused && left < 2 && duration > 0 {
+                endedItem = item
+                trackEnded()
+            }
+        }
+    }
     func togglePlay() { isPlaying ? pause() : play() }
 
     func seek(_ s: Double) {
