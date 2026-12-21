@@ -1,0 +1,10 @@
+name: Diagnóstico audio
+on:
+  push:
+    branches: [diag]
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 diag/inspect.py QxhGSp4DTys wnJ6LuUFpMo C6C1HIjSTT8
