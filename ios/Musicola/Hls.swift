@@ -50,7 +50,7 @@ final class Hls {
 
     /// Prepara la canción (índice + primer trozo) y devuelve la dirección de su lista HLS local.
     @MainActor
-    func prepare(_ id: String, _ r: Resolver.Resolved) async throws -> URL {
+    func prepare(_ id: String, _ r: Resolver.Resolved, at: Double = 0) async throws -> URL {
         let base = try await LocalServer.shared.base()
         if entry(id) == nil {
             if let t = inflight[id] { try await t.value } else {
@@ -60,8 +60,9 @@ final class Hls {
                 try await t.value
             }
         }
-        // el primer trozo, ya en memoria: así suena al instante
-        if let e = entry(id), let first = e.segs.first {
+        // el trozo por el que se empieza, ya en memoria: así suena al instante
+        var start = 0.0
+        if let e = entry(id), let first = e.segs.first(where: { start += $0.dur; return start > at }) ?? e.segs.first {
             _ = try? await chunk(id, off: 0, len: e.initEnd)
             _ = try? await chunk(id, off: first.off, len: first.len)
         }

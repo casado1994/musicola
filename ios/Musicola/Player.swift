@@ -109,7 +109,7 @@ final class Player: ObservableObject {
             MainActor.assumeIsolated {
                 if type == .ended, let o = info[AVAudioSessionInterruptionOptionKey] as? UInt,
                    AVAudioSession.InterruptionOptions(rawValue: o).contains(.shouldResume) {
-                    self?.player.play()
+                    if let self, !self.userPaused { self.play() }
                 }
             }
         }
@@ -261,6 +261,8 @@ final class Player: ObservableObject {
         isLoading = true
         if autoplay { userPaused = false }
         wdStuck = 0; wdLast = -1
+        suspended = false; pausedAt = nil
+        seeking = at > 1 // hasta llegar al punto de partida no se hace caso al reloj del reproductor
         // Que iOS no duerma la app mientras prepara la siguiente (iPhone bloqueado, CarPlay)
         let bg = UIApplication.shared.beginBackgroundTask(withName: "musicola-carga")
         player.pause()
@@ -286,7 +288,7 @@ final class Player: ObservableObject {
                     if source == .hls {
                         let t1 = Date()
                         do {
-                            url = try await Hls.shared.prepare(t.id, r)
+                            url = try await Hls.shared.prepare(t.id, r, at: at)
                             hls = true
                             indexMs = Int(Date().timeIntervalSince(t1) * 1000)
                         } catch let e as Hls.Incoherent {
@@ -319,17 +321,24 @@ final class Player: ObservableObject {
             timing = Timing(id: t.id, start: start, resolve: resolveMs, index: indexMs, source: source)
             observe(item, track: t, at: at)
             player.replaceCurrentItem(with: item)
-            if at > 1 { await player.seek(to: CMTime(seconds: at, preferredTimescale: 600)) }
-            guard token == loadToken else { return }
-            if autoplay { player.playImmediately(atRate: 1); isPlaying = true }
-            updateNowPlaying()
             // Vigilante: si la lista HLS del iPhone no suena en 7 s, se prueba la siguiente forma
             if autoplay && source == .hls {
-                try? await Task.sleep(nanoseconds: 7_000_000_000)
-                if token == loadToken, player.timeControlStatus == .waitingToPlayAtSpecifiedRate, player.currentItem === item {
-                    fallback(t, reason: "no arrancó en 7 s")
+                Task {
+                    try? await Task.sleep(nanoseconds: 7_000_000_000)
+                    if token == loadToken, !userPaused, player.currentItem === item,
+                       seeking || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                        fallback(t, reason: "no arrancó en 7 s")
+                    }
                 }
             }
+            if at > 1 {
+                await player.seek(to: CMTime(seconds: at, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                guard token == loadToken else { return }
+                seeking = false
+            }
+            guard token == loadToken else { return }
+            if autoplay && !userPaused { player.playImmediately(atRate: 1); isPlaying = true }
+            updateNowPlaying()
         }
     }
 
@@ -369,6 +378,7 @@ final class Player: ObservableObject {
             if let v = tm.resolve { body["youtube_ms"] = v }
             if let v = tm.index { body["indice_ms"] = v }
         }
+        if let r = resumedAfter { body["reanudada_tras_s"] = r; resumedAfter = nil }
         extra.forEach { body[$0.key] = $0.value }
         API.debug(body)
     }
@@ -396,6 +406,8 @@ final class Player: ObservableObject {
                     if let c = self.current { self.report(c) }
                 }
                 let playing = p.timeControlStatus != .paused
+                if !playing, self.pausedAt == nil, !self.isLoading { self.pausedAt = Date() }
+                if playing { self.pausedAt = nil }
                 if playing != self.isPlaying { self.isPlaying = playing; self.updateNowPlaying() }
                 self.syncRate()
             }
@@ -436,9 +448,42 @@ final class Player: ObservableObject {
     func play() {
         userPaused = false
         if player.currentItem == nil, let t = current { load(t, autoplay: true, at: position); return }
+        if player.timeControlStatus == .paused, let t = current, sleptWhilePaused {
+            resumeAfterSleep(t)
+            return
+        }
         player.play(); isPlaying = true; updateNowPlaying()
     }
-    func pause() { userPaused = true; player.pause(); isPlaying = false; updateNowPlaying() }
+    func pause() {
+        userPaused = true; pausedAt = Date()
+        player.pause(); isPlaying = false; updateNowPlaying()
+    }
+
+    // MARK: - Reanudar tras una pausa larga
+    // En pausa, iOS duerme la app a los pocos segundos y le corta las conexiones: el audio cargado
+    // queda inservible y al darle al play se quedaba esperando. Si ha pasado, se abre de nuevo el
+    // servidor interno y se carga la canción en el mismo punto (los trozos siguen en memoria).
+    private var pausedAt: Date?
+    private var lastTick = Date()
+    private var suspended = false
+    private var resumedAfter: Int?
+
+    private var sleptWhilePaused: Bool {
+        suspended || Date().timeIntervalSince(lastTick) > 5
+            || pausedAt.map { Date().timeIntervalSince($0) > 120 } == true
+    }
+
+    private func resumeAfterSleep(_ t: Track) {
+        resumedAfter = pausedAt.map { Int(Date().timeIntervalSince($0)) } ?? 0
+        LocalServer.shared.restart()
+        API.session.flush {} // conexiones nuevas: las de antes de dormir están muertas
+        hlsRetried.remove(t.id)
+        isPlaying = true
+        load(t, autoplay: true, at: position)
+    }
+
+    /// Solo para la prueba automática: deja la app como si iOS la hubiera dormido
+    func simulateSleep() { LocalServer.shared.restart(); suspended = true }
 
     // MARK: - Vigilante de fin de canción
     // En algunos audios la lista de trozos dura más que el sonido: al acabar, el reproductor se
@@ -457,6 +502,9 @@ final class Player: ObservableObject {
     }
 
     private func checkStuck() {
+        // Este aviso llega cada segundo; si ha faltado un rato, es que iOS durmió la app
+        if Date().timeIntervalSince(lastTick) > 5, player.timeControlStatus == .paused { suspended = true }
+        lastTick = Date()
         guard let item = player.currentItem, item !== endedItem, let t = current, !seeking else { wdStuck = 0; return }
         let raw = player.currentTime().seconds
         guard raw.isFinite else { return }

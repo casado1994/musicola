@@ -33,6 +33,27 @@ enum DemoData {
         if p.favs.isEmpty { p.favs = tracks }
         if p.queue.isEmpty { p.queue = tracks; p.index = 0; p.duration = 352; p.position = 95 }
         if p.playlists.isEmpty { p.createPlaylist("Para el coche", tracks: tracks) }
+        // Prueba de reanudar tras dormir (-testresume)
+        if ProcessInfo.processInfo.arguments.contains("-testresume") {
+            p.queue = tracks
+            p.playIndex(0)
+            Task {
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                p.seek(100)
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                p.pause()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                let at = p.position
+                p.simulateSleep()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                let t0 = Date()
+                p.play()
+                while p.position < at + 0.3, Date().timeIntervalSince(t0) < 20 { try? await Task.sleep(nanoseconds: 50_000_000) }
+                API.debug(["motor": "app iPhone", "cancion": "prueba reanudar",
+                           "prueba": "pausada en \(String(format: "%.1f", at)) s; sigue en \(String(format: "%.1f", p.position)) s tras \(Int(Date().timeIntervalSince(t0) * 1000)) ms; sonando=\(p.isPlaying)"])
+            }
+            return
+        }
         // Prueba de fin de canción (-testend): salta al final y comprueba que empieza la siguiente
         if ProcessInfo.processInfo.arguments.contains("-testend") {
             p.queue = tracks

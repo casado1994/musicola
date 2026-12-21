@@ -75,6 +75,8 @@ jobs:
           xcrun simctl io "$UDID" screenshot "shots/0-sonando.png"
           xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testend
           sleep 35
+          xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testresume
+          sleep 50
           xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -autoplay
           sleep 30
           shot 1-inicio -demo
