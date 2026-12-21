@@ -1,5 +1,5 @@
 import AVFoundation
-import Network
+import UIKit
 
 /// Arranque rápido y reproducción completa del audio en el iPhone.
 ///
@@ -246,88 +246,154 @@ final class Hls {
 }
 
 /// Servidor HTTP mínimo en 127.0.0.1 (solo accesible desde el propio iPhone) que entrega al
-/// reproductor la lista HLS y los trozos de audio.
+/// reproductor la lista HLS y los trozos de audio. Hecho con sockets clásicos (como GCDWebServer):
+/// la versión anterior (Network.framework) no aceptaba conexiones en un iPhone real.
 final class LocalServer {
     static let shared = LocalServer()
-    private let queue = DispatchQueue(label: "musicola.local")
-    private var listener: NWListener?
+    private let lock = NSLock()
+    private var fd: Int32 = -1
     private var port: UInt16 = 0
-    private var waiters: [CheckedContinuation<UInt16, Error>] = []
+    private var generation = 0
+    private let io = DispatchQueue(label: "musicola.local.io", attributes: .concurrent)
 
-    /// Dirección base (arranca el servidor si hace falta, p. ej. tras volver de segundo plano)
+    private init() {
+        // Al volver a primer plano iOS puede haber cerrado el socket: se comprueba
+        NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in
+            if !LocalServer.shared.alive() { LocalServer.shared.restart() }
+        }
+    }
+
+    /// Dirección base; arranca (o rearranca) el servidor si hace falta
     func base() async throws -> URL {
-        let p: UInt16 = try await withCheckedThrowingContinuation { c in
-            queue.async {
-                if let l = self.listener, l.state == .ready, self.port != 0 { c.resume(returning: self.port); return }
-                self.waiters.append(c)
-                if self.listener == nil { self.start() }
-            }
+        let p: UInt16 = try lock.withLock {
+            if fd < 0 || port == 0 { try startLocked() }
+            return port
         }
         return URL(string: "http://127.0.0.1:\(p)")!
     }
 
-    private func start() {
-        do {
-            let params = NWParameters.tcp
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-            params.allowLocalEndpointReuse = true
-            let l = try NWListener(using: params)
-            l.newConnectionHandler = { [weak self] c in self?.handle(c) }
-            l.stateUpdateHandler = { [weak self] st in
-                guard let self else { return }
-                switch st {
-                case .ready:
-                    self.port = l.port?.rawValue ?? 0
-                    self.waiters.forEach { $0.resume(returning: self.port) }
-                    self.waiters = []
-                case .failed(let e):
-                    print("[musicola] servidor local: \(e)")
-                    self.listener?.cancel(); self.listener = nil; self.port = 0
-                    self.waiters.forEach { $0.resume(throwing: e) }
-                    self.waiters = []
-                case .cancelled:
-                    if self.listener === l { self.listener = nil; self.port = 0 }
-                default: break
-                }
-            }
-            listener = l
-            l.start(queue: queue)
-        } catch {
-            waiters.forEach { $0.resume(throwing: error) }
-            waiters = []
+    /// Cierra y vuelve a abrir (nuevo puerto)
+    func restart() {
+        lock.withLock {
+            if fd >= 0 { generation += 1; Darwin.close(fd); fd = -1; port = 0 }
+            try? startLocked()
         }
     }
 
-    private func handle(_ c: NWConnection) {
-        c.start(queue: queue)
-        receive(c, Data())
+    /// ¿Sigue aceptando conexiones? (prueba real de conexión)
+    func alive() -> Bool {
+        let p = lock.withLock { port }
+        guard p != 0 else { return false }
+        let c = socket(AF_INET, SOCK_STREAM, 0)
+        guard c >= 0 else { return false }
+        defer { Darwin.close(c) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = p.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let r = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(c, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        return r == 0
     }
 
-    private func receive(_ c: NWConnection, _ buf: Data) {
-        c.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, done, err in
-            guard let self else { return }
-            var b = buf
-            if let data { b.append(data) }
-            if let r = b.range(of: Data("\r\n\r\n".utf8)) {
-                let head = String(decoding: b[..<r.lowerBound], as: UTF8.self)
-                Task { await self.respond(c, head) }
-            } else if done || err != nil || b.count > 65536 {
-                c.cancel()
-            } else {
-                self.receive(c, b)
+    struct ServerError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private func startLocked() throws {
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        guard s >= 0 else { throw ServerError(message: "socket \(errno)") }
+        var yes: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0 // el sistema elige uno libre
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var r = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard r == 0 else { Darwin.close(s); throw ServerError(message: "bind \(errno)") }
+        guard listen(s, 64) == 0 else { Darwin.close(s); throw ServerError(message: "listen \(errno)") }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        r = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(s, $0, &len) }
+        }
+        guard r == 0 else { Darwin.close(s); throw ServerError(message: "getsockname \(errno)") }
+        fd = s
+        port = UInt16(bigEndian: addr.sin_port)
+        print("[musicola] servidor local en el puerto \(port)")
+        let gen = generation
+        let t = Thread { [weak self] in self?.acceptLoop(s, gen) }
+        t.name = "musicola.local.accept"
+        t.qualityOfService = .userInitiated
+        t.start()
+    }
+
+    private func acceptLoop(_ s: Int32, _ gen: Int) {
+        while true {
+            var p = pollfd(fd: s, events: Int16(POLLIN), revents: 0)
+            let r = poll(&p, 1, 1000)
+            if lock.withLock({ generation != gen }) { return } // rearrancado: este hilo sobra
+            if r == 0 || (r < 0 && errno == EINTR) { continue }
+            let bad = r < 0 || (p.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0
+            let c = bad ? -1 : accept(s, nil, nil)
+            if c < 0 {
+                if !bad && (errno == EINTR || errno == EAGAIN) { continue }
+                // socket anulado por iOS: se cierra y el próximo uso lo reabre
+                lock.withLock { if generation == gen { generation += 1; Darwin.close(s); fd = -1; port = 0 } }
+                return
             }
+            var yes: Int32 = 1
+            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            io.async { self.serve(c) }
         }
     }
 
-    private func respond(_ c: NWConnection, _ head: String) async {
+    private func serve(_ c: Int32) {
+        // Leer la petición hasta la línea en blanco
+        var buf = [UInt8](repeating: 0, count: 8192)
+        var req = Data()
+        while req.count < 65536 {
+            let n = read(c, &buf, buf.count)
+            if n <= 0 { Darwin.close(c); return }
+            req.append(buf, count: n)
+            if req.range(of: Data("\r\n\r\n".utf8)) != nil { break }
+        }
+        let head = String(decoding: req, as: UTF8.self)
+        let sem = DispatchSemaphore(value: 0)
+        var out = Data()
+        Task.detached(priority: .userInitiated) {
+            out = await self.response(head)
+            sem.signal()
+        }
+        sem.wait()
+        out.withUnsafeBytes { raw in
+            var off = 0
+            while off < raw.count {
+                let n = write(c, raw.baseAddress! + off, raw.count - off)
+                if n <= 0 { break }
+                off += n
+            }
+        }
+        Darwin.close(c)
+    }
+
+    private func response(_ head: String) async -> Data {
         let lines = head.components(separatedBy: "\r\n")
         let parts = (lines.first ?? "").split(separator: " ")
+        let method = parts.first.map(String.init) ?? "GET"
         let path = parts.count > 1 ? String(parts[1]) : "/"
         var range: (Int, Int?)?
         for l in lines.dropFirst() where l.lowercased().hasPrefix("range:") {
             let v = l.split(separator: "=").last.map(String.init) ?? ""
             let ab = v.split(separator: "-", omittingEmptySubsequences: false)
-            if let a = Int(ab.first ?? "") { range = (a, ab.count > 1 ? Int(ab[1]) : nil) }
+            if let a = Int(ab.first?.trimmingCharacters(in: .whitespaces) ?? "") {
+                range = (a, ab.count > 1 ? Int(ab[1].trimmingCharacters(in: .whitespaces)) : nil)
+            }
         }
         let seg = path.split(separator: "/").map(String.init)
         var body: Data?
@@ -339,23 +405,21 @@ final class LocalServer {
             body = try? await Hls.shared.chunk(seg[1], off: off, len: len)
         }
         guard let full = body else {
-            send(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", nil)
-            return
+            return Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
         }
+        var header: String
+        var payload = full
         if let (a, b) = range, a < full.count {
             let end = min(b ?? full.count - 1, full.count - 1)
-            let part = full.subdata(in: a..<end + 1)
-            send(c, "HTTP/1.1 206 Partial Content\r\nContent-Type: \(type)\r\nContent-Length: \(part.count)\r\n" +
-                 "Content-Range: bytes \(a)-\(end)/\(full.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", part)
+            payload = full.subdata(in: a..<end + 1)
+            header = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(a)-\(end)/\(full.count)\r\n"
         } else {
-            send(c, "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\nContent-Length: \(full.count)\r\n" +
-                 "Accept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", full)
+            header = "HTTP/1.1 200 OK\r\n"
         }
-    }
-
-    private func send(_ c: NWConnection, _ header: String, _ body: Data?) {
+        header += "Content-Type: \(type)\r\nContent-Length: \(payload.count)\r\nAccept-Ranges: bytes\r\n" +
+                  "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
         var d = Data(header.utf8)
-        if let body { d.append(body) }
-        c.send(content: d, completion: .contentProcessed { _ in c.cancel() })
+        if method != "HEAD" { d.append(payload) }
+        return d
     }
 }

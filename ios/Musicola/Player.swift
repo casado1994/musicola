@@ -294,8 +294,11 @@ final class Player: ObservableObject {
                             report(t, extra: ["fallo": "iphone-hls: \(e.detail)"])
                             source = .serverHls
                         } catch {
-                            print("[musicola] sin HLS (\(error.localizedDescription)): archivo directo")
-                            source = .direct
+                            // El archivo directo de YouTube da al reproductor de Apple duraciones al
+                            // doble en muchos audios: mejor el servidor de Musicola.
+                            print("[musicola] sin HLS (\(error.localizedDescription)): servidor")
+                            report(t, extra: ["fallo": "iphone-hls: \(error.localizedDescription)"])
+                            source = .serverHls
                         }
                     }
                 } catch {
@@ -335,14 +338,18 @@ final class Player: ObservableObject {
         guard current?.id == t.id else { return }
         let cur = attempt[t.id] ?? .hls
         report(t, extra: ["fallo": "\(cur.name): \(reason)"])
-        if cur == .hls && !hlsRetried.contains(t.id) { // un segundo intento (p. ej. tras volver de segundo plano)
+        if cur == .hls && !hlsRetried.contains(t.id) {
+            // un segundo intento con el servidor interno recién abierto (iOS puede habérselo cerrado)
             hlsRetried.insert(t.id)
+            LocalServer.shared.restart()
             load(t, autoplay: true, at: position, from: .hls)
             return
         }
         if cur == .hls { Hls.shared.invalidate(t.id) }
         if cur == .direct { Task { await Resolver.shared.invalidate(t.id) } }
-        guard let next = Source(rawValue: cur.rawValue + 1) else {
+        // el archivo directo de YouTube se salta: del iPhone se pasa al servidor
+        let following: Source? = cur == .hls ? .serverHls : Source(rawValue: cur.rawValue + 1)
+        guard let next = following else {
             attempt[t.id] = nil
             isLoading = false
             toast = "No se pudo reproducir «\(t.title)»"
