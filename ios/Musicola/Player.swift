@@ -79,29 +79,17 @@ final class Player: ObservableObject {
                     self.testPassed = true
                     API.debug(["cancion": String(c.title.prefix(40)), "motor": "app iPhone", "prueba": "pasa del minuto: \(Int(self.position)) s"])
                 }
-                if let raw = self.player.currentItem?.duration.seconds, raw.isFinite, raw > 0 {
-                    // Algunos audios llevan el reloj al doble (o a la mitad), venga de donde venga:
-                    // si su duración no cuadra con la real de la canción, se corrige el reloj entero
-                    // (posición, duración y saltos), no solo el número del final.
-                    if let known = self.current?.duration, known > 1, abs(raw * self.timeScale / known - 1) > 0.05 {
-                        let k = known / raw
-                        if abs(k - 1) > 0.05 { self.timeScale = k } else { self.timeScale = 1 }
+                // El tiempo es el que da el reproductor, sin correcciones.
+                if let item = self.player.currentItem, item.status == .readyToPlay {
+                    let d = item.duration.seconds
+                    if d.isFinite, d > 0 {
+                        self.duration = d
+                        self.checkCoherent(item, d)
                     }
-                    self.duration = raw * self.timeScale
-                }
-                // durante la carga el reproductor aún da 0: no se pisa la posición de partida
-                if self.player.currentItem?.status == .readyToPlay, !self.seeking {
-                    self.position = t.seconds.isFinite ? t.seconds * self.timeScale : 0
+                    if !self.seeking, t.seconds.isFinite { self.position = t.seconds }
                 }
                 self.syncRate()
                 self.syncNowPlayingIfNeeded()
-                // Red de seguridad: si el contador llega al final y el reproductor sigue «sonando»
-                // (pasa en algunos audios tras mover la barra), se da la canción por terminada.
-                if self.duration > 1, self.position >= self.duration - 0.3, self.player.rate > 0,
-                   let item = self.player.currentItem, item !== self.endedItem {
-                    self.endedItem = item
-                    self.trackEnded()
-                }
             }
         }
         setupSession()
@@ -129,23 +117,27 @@ final class Player: ObservableObject {
 
     private func setupRemote() {
         let c = MPRemoteCommandCenter.shared()
-        // Los mandos (pantalla de bloqueo, auriculares, CarPlay) llegan por el hilo principal
-        c.playCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.play() }; return .success }
-        c.pauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.pause() }; return .success }
-        c.togglePlayPauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.togglePlay() }; return .success }
-        c.nextTrackCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.next() }; return .success }
-        c.previousTrackCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.previous() }; return .success }
+        // Mandos de la pantalla de bloqueo, auriculares y CarPlay. Pueden llegar por cualquier
+        // hilo: se pasan siempre al principal (antes podía cerrarse la app).
+        func onMain(_ f: @escaping @MainActor () -> Void) {
+            if Thread.isMainThread { MainActor.assumeIsolated { f() } } else { DispatchQueue.main.async { f() } }
+        }
+        c.playCommand.addTarget { [weak self] _ in onMain { self?.play() }; return .success }
+        c.pauseCommand.addTarget { [weak self] _ in onMain { self?.pause() }; return .success }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in onMain { self?.togglePlay() }; return .success }
+        c.nextTrackCommand.addTarget { [weak self] _ in onMain { self?.next() }; return .success }
+        c.previousTrackCommand.addTarget { [weak self] _ in onMain { self?.previous() }; return .success }
         c.changePlaybackPositionCommand.addTarget { [weak self] e in
             if let e = e as? MPChangePlaybackPositionCommandEvent {
                 let t = e.positionTime
-                MainActor.assumeIsolated { self?.seek(t) }
+                onMain { self?.seek(t) }
             }
             return .success
         }
         c.likeCommand.isEnabled = true
         c.likeCommand.localizedTitle = "Favorita"
         c.likeCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated { if let t = self?.current { self?.toggleFav(t) } }
+            onMain { if let t = self?.current { self?.toggleFav(t) } }
             return .success
         }
     }
@@ -178,6 +170,7 @@ final class Player: ObservableObject {
             MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
             // solo avanza cuando de verdad suena (no mientras carga)
             MPNowPlayingInfoPropertyPlaybackRate: rateNow,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         let d = duration > 0 ? duration : (t.duration ?? 0)
@@ -255,8 +248,6 @@ final class Player: ObservableObject {
     }
     private var attempt: [String: Source] = [:]
     private var hlsRetried = Set<String>()
-    /// Corrección del reloj de algunos audios (ver Hls.scale)
-    private var timeScale = 1.0
     private weak var endedItem: AVPlayerItem?
     private var testPassed = false
     private var iphoneBlockedUntil = Date.distantPast // YouTube no da audio a este iPhone: al servidor directamente
@@ -276,7 +267,6 @@ final class Player: ObservableObject {
         // Contador a cero (o donde toque) desde el primer momento, no el de la canción anterior
         position = at
         duration = t.duration ?? 0
-        if from == nil { timeScale = 1 }
         Task {
             defer { UIApplication.shared.endBackgroundTask(bg) }
             var source = from ?? attempt[t.id] ?? (Date() < iphoneBlockedUntil ? .serverHls : .hls)
@@ -299,6 +289,10 @@ final class Player: ObservableObject {
                             url = try await Hls.shared.prepare(t.id, r)
                             hls = true
                             indexMs = Int(Date().timeIntervalSince(t1) * 1000)
+                        } catch let e as Hls.Incoherent {
+                            // audio con tiempos que no cuadran: mejor el del servidor
+                            report(t, extra: ["fallo": "iphone-hls: \(e.detail)"])
+                            source = .serverHls
                         } catch {
                             print("[musicola] sin HLS (\(error.localizedDescription)): archivo directo")
                             source = .direct
@@ -315,7 +309,6 @@ final class Player: ObservableObject {
             if source == .server { url = API.serverStream(t.id) }
             attempt[t.id] = source
             guard token == loadToken else { return }
-            timeScale = hls ? Hls.shared.scale(t.id) : 1
             if hls { headers = [:] } // la lista y los trozos los sirve la propia app
             let asset = AVURLAsset(url: url, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
             let item = AVPlayerItem(asset: asset)
@@ -323,7 +316,7 @@ final class Player: ObservableObject {
             timing = Timing(id: t.id, start: start, resolve: resolveMs, index: indexMs, source: source)
             observe(item, track: t, at: at)
             player.replaceCurrentItem(with: item)
-            if at > 1 { await player.seek(to: CMTime(seconds: at / timeScale, preferredTimescale: 600)) }
+            if at > 1 { await player.seek(to: CMTime(seconds: at, preferredTimescale: 600)) }
             guard token == loadToken else { return }
             if autoplay { player.playImmediately(atRate: 1); isPlaying = true }
             updateNowPlaying()
@@ -409,6 +402,22 @@ final class Player: ObservableObject {
         }
     }
 
+    /// Si el audio que se está tocando dura claramente distinto de lo que dice YouTube (pasa con
+    /// algunos audios servidos al iPhone), la barra y el final de la canción irían mal: esa canción
+    /// pasa a sonar desde el servidor de Musicola, cuyo audio sí cuadra.
+    private var coherentChecked: AVPlayerItem?
+    private func checkCoherent(_ item: AVPlayerItem, _ d: Double) {
+        guard coherentChecked !== item, let t = current else { return }
+        coherentChecked = item
+        let src = attempt[t.id] ?? .hls
+        guard src.rawValue <= Source.direct.rawValue, let real = Hls.shared.expected(t.id) ?? t.duration, real > 5 else { return }
+        if abs(d / real - 1) > 0.08 {
+            report(t, extra: ["fallo": "\(src.name): dura \(Int(d)) s y debería \(Int(real)) s"])
+            attempt[t.id] = .serverHls
+            load(t, autoplay: isPlaying || !userPaused, at: min(position, real - 1), from: .serverHls)
+        }
+    }
+
     private func trackEnded() {
         if repeatMode == 2 {
             endedItem = nil
@@ -444,8 +453,9 @@ final class Player: ObservableObject {
         guard let item = player.currentItem, item !== endedItem, let t = current, !seeking else { wdStuck = 0; return }
         let raw = player.currentTime().seconds
         guard raw.isFinite else { return }
-        let pos = raw * timeScale
-        let left = duration > 0 ? duration - pos : .infinity
+        let pos = raw
+        let d = item.duration.seconds
+        let left = d.isFinite && d > 0 ? d - pos : .infinity
         if player.rate > 0 {
             // quiere sonar pero el tiempo no avanza
             if abs(raw - wdLast) < 0.05 { wdStuck += 1 } else { wdStuck = 0; wdLast = raw }
@@ -461,7 +471,7 @@ final class Player: ObservableObject {
         } else {
             wdStuck = 0
             // parada sola justo al final, sin aviso de fin y sin que la hayas pausado tú
-            if !userPaused && left < 2 && duration > 0 {
+            if !userPaused && left < 2 && isLoading == false && item.status == .readyToPlay {
                 endedItem = item
                 trackEnded()
             }
@@ -472,13 +482,13 @@ final class Player: ObservableObject {
     func seek(_ s: Double) {
         seeking = true
         position = s
-        player.seek(to: CMTime(seconds: s / timeScale, preferredTimescale: 600),
+        player.seek(to: CMTime(seconds: s, preferredTimescale: 600),
                     toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.seeking = false
                 let t = self.player.currentTime().seconds
-                if t.isFinite { self.position = t * self.timeScale }
+                if t.isFinite { self.position = t }
                 self.syncRate()
                 self.updateNowPlaying()
             }

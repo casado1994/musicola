@@ -16,7 +16,7 @@ final class Hls {
 
     struct Seg { let off: Int; let len: Int; let dur: Double }
     private struct Entry {
-        var url: URL; var userAgent: String; var initEnd: Int; var segs: [Seg]; var at: Date; var rn = 0; var scale = 1.0
+        var url: URL; var userAgent: String; var initEnd: Int; var segs: [Seg]; var at: Date; var rn = 0; var expected: Double?
     }
 
     private let lock = NSLock()
@@ -32,7 +32,11 @@ final class Hls {
     }
 
     /// Segundos reales por cada segundo del reloj del archivo (1 casi siempre)
-    func scale(_ id: String) -> Double { entry(id)?.scale ?? 1 }
+    /// Duración real que da YouTube para el audio de esta canción
+    func expected(_ id: String) -> Double? { entry(id)?.expected }
+
+    /// El audio trae tiempos que no cuadran entre sí: no se usa desde el iPhone
+    struct Incoherent: Error { let detail: String }
 
     func invalidate(_ id: String) {
         lock.lock(); entries[id] = nil; lock.unlock()
@@ -68,14 +72,19 @@ final class Hls {
         let end = r.indexEnd.map { max($0, 1023) } ?? 16383
         let head = try await Self.fetch(r.url, rn: 0, from: 0, to: end, ua: r.userAgent)
         guard let (initEnd, raw) = Self.index(head), !raw.isEmpty else { throw HlsError(message: "audio sin índice") }
-        // En algunos audios el reloj interno va al doble (o a la mitad) del real: el sonido va bien,
-        // pero los segundos que cuenta el reproductor no. Se guarda la proporción para corregirlos.
+        // Los tiempos del índice, de la cabecera y los que da YouTube deben cuadrar. Si no
+        // (algún audio raro), con él la barra y el final de la canción irían mal.
         let segs = raw
         let total = raw.reduce(0) { $0 + $1.dur }
-        var scale = 1.0
-        if let real = r.seconds, real > 1, total > 0, abs(total / real - 1) > 0.05 { scale = real / total }
+        let header = Self.mdhdSeconds(head.prefix(initEnd))
+        for (name, v) in [("youtube", r.seconds), ("cabecera", header)] {
+            if let v, v > 5, abs(total / v - 1) > 0.05 {
+                throw Incoherent(detail: "índice \(Int(total)) s, \(name) \(Int(v)) s")
+            }
+        }
         lock.lock()
-        entries[id] = Entry(url: r.url, userAgent: r.userAgent, initEnd: initEnd, segs: segs, at: Date(), rn: 1, scale: scale)
+        entries[id] = Entry(url: r.url, userAgent: r.userAgent, initEnd: initEnd, segs: segs, at: Date(), rn: 1,
+                            expected: r.seconds ?? header ?? total)
         if entries.count > 100 { entries.removeAll() }
         lock.unlock()
         // la cabecera ya está bajada
@@ -181,6 +190,18 @@ final class Hls {
             return d.subdata(in: from..<min(d.count, to + 1))
         }
         return d
+    }
+
+    /// Duración según la cabecera del audio (caja mdhd)
+    static func mdhdSeconds(_ d: Data) -> Double? {
+        let b = [UInt8](d)
+        guard let r = d.range(of: Data("mdhd".utf8)) else { return nil }
+        let s = r.upperBound - d.startIndex
+        func be(_ p: Int, _ n: Int) -> UInt64 { b[p..<p + n].reduce(0) { $0 << 8 | UInt64($1) } }
+        guard s + 32 <= b.count else { return nil }
+        let v = b[s]
+        let (ts, du): (UInt64, UInt64) = v == 0 ? (be(s + 12, 4), be(s + 16, 4)) : (be(s + 20, 4), be(s + 24, 8))
+        return ts > 0 ? Double(du) / Double(ts) : nil
     }
 
     /// (fin de la cabecera, fragmentos) a partir del índice sidx; nil si el archivo no lo tiene.
