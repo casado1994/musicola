@@ -17,6 +17,7 @@ struct ContentView: View {
     @State private var tab: Tab = Self.initialTab()
     @State private var showFull = false
     @State private var addTarget: Track?
+    @State private var homePath = NavigationPath()
 
     static func initialTab() -> Tab {
         // Para las capturas automáticas: -tab search
@@ -33,29 +34,52 @@ struct ContentView: View {
         return .home
     }
 
+    @ViewBuilder private func screen(_ t: Tab) -> some View {
+        switch t {
+        case .home: NavigationStack(path: $homePath) { HomeView(tab: $tab) }
+        case .search: NavigationStack { SearchView() }
+        case .queue: NavigationStack { QueueView() }
+        case .favs: NavigationStack { FavoritesView() }
+        case .lists: NavigationStack { ListsView() }
+        }
+    }
+
+    @ViewBuilder private var layout: some View {
+        if #available(iOS 26.0, *) {
+            // iOS 26: la barra de menú del sistema, en Liquid Glass, con el mini reproductor
+            // flotando encima en su propia cápsula de cristal.
+            TabView(selection: $tab) {
+                ForEach(Tab.allCases, id: \.self) { t in
+                    screen(t)
+                        .tabItem { Label(t.label, systemImage: t.icon) }
+                        .badge(t == .queue ? p.queue.count : t == .lists ? p.playlists.count : 0)
+                        .tag(t)
+                }
+            }
+            .modifier(GlassMini(show: p.current != nil) {
+                MiniPlayer(glass: true, onOpen: { showFull = true }, onAdd: { addTarget = $0 })
+                    .environmentObject(p)
+            })
+        } else {
+            ZStack {
+                bg.ignoresSafeArea()
+                screen(tab)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    if p.current != nil {
+                        MiniPlayer(onOpen: { showFull = true }, onAdd: { addTarget = $0 })
+                            .padding(.horizontal, 8).padding(.top, 4)
+                    }
+                    MenuBar(tab: $tab)
+                }
+                .background(.ultraThinMaterial)
+            }
+        }
+    }
+
     var body: some View {
-        ZStack {
-            bg.ignoresSafeArea()
-            Group {
-                switch tab {
-                case .home: NavigationStack { HomeView(tab: $tab) }
-                case .search: NavigationStack { SearchView() }
-                case .queue: NavigationStack { QueueView() }
-                case .favs: NavigationStack { FavoritesView() }
-                case .lists: NavigationStack { ListsView() }
-                }
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                if p.current != nil {
-                    MiniPlayer(onOpen: { showFull = true }, onAdd: { addTarget = $0 })
-                        .padding(.horizontal, 8).padding(.top, 4)
-                }
-                MenuBar(tab: $tab)
-            }
-            .background(.ultraThinMaterial)
-        }
+        layout
         .fullScreenCover(isPresented: $showFull) {
             FullPlayerView(onClose: { showFull = false }, onQueue: { showFull = false; tab = .queue })
                 .environmentObject(p)
@@ -66,6 +90,23 @@ struct ContentView: View {
         .environment(\.addToList, { addTarget = $0 })
         .onAppear {
             if ProcessInfo.processInfo.arguments.contains("-full"), p.current != nil { showFull = true }
+            if ProcessInfo.processInfo.arguments.contains("-openlist"), let pl = p.playlists.first { homePath.append(pl) }
+        }
+    }
+}
+
+/// Mini reproductor como accesorio de la barra de cristal (iOS 26)
+@available(iOS 26.0, *)
+struct GlassMini<Mini: View>: ViewModifier {
+    let show: Bool
+    @ViewBuilder let mini: () -> Mini
+    func body(content: Content) -> some View {
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: show) { mini() }
+        } else {
+            content.tabViewBottomAccessory {
+                if show { mini() } else { Text("Nada sonando").font(.subheadline).foregroundStyle(.secondary) }
+            }
         }
     }
 }
@@ -293,7 +334,11 @@ struct HomeView: View {
             }
             .padding(.bottom, 20)
         }
-        .navigationTitle("Musicola")
+        // Sin título: la pantalla empieza directamente por el contenido
+        .toolbar(.hidden, for: .navigationBar)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            Color.clear.frame(height: 4).background(.black.opacity(0.8)) // la hora se lee al desplazar
+        }
         .navigationDestination(for: YtList.self) { YtPlaylistView(list: $0) }
         .navigationDestination(for: Playlist.self) { PlaylistView(pid: $0.id) }
         .task { await home.load() }
@@ -532,6 +577,7 @@ struct YtPlaylistView: View {
             }
         }
         .navigationTitle("")
+        .toolbar(.visible, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .task {
             guard data == nil else { return }
@@ -649,6 +695,7 @@ struct PlaylistView: View {
         .listStyle(.plain)
         .overlay { if pl?.tracks.isEmpty == true { Text("Lista vacía: añade canciones desde el menú ⋯").foregroundStyle(.secondary) } }
         .navigationTitle("")
+        .toolbar(.visible, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { EditButton() }

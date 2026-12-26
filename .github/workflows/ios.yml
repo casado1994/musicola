@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel # Xcode 26: necesario para Liquid Glass
     steps:
       - uses: actions/checkout@v4
 
@@ -80,6 +80,7 @@ jobs:
           xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -autoplay
           sleep 30
           shot 1-inicio -demo
+          shot 1b-lista -demo -openlist
           shot 2-buscar -demo -tab search -q estopa
           shot 3-reproductor -demo -full
           shot 4-cola -demo -tab queue

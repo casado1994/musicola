@@ -4,6 +4,7 @@ import SwiftUI
 /// Tocarlo o deslizarlo hacia arriba abre el reproductor completo; a los lados cambia de canción.
 struct MiniPlayer: View {
     @EnvironmentObject var p: Player
+    var glass = false // dentro de la cápsula de Liquid Glass (iOS 26): sin fondo propio
     let onOpen: () -> Void
     let onAdd: (Track) -> Void
 
@@ -11,7 +12,7 @@ struct MiniPlayer: View {
         if let t = p.current {
             ZStack(alignment: .bottom) {
                 HStack(spacing: 10) {
-                    Thumb(url: t.thumbURL, size: 42)
+                    Thumb(url: t.thumbURL, size: glass ? 34 : 42)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(t.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                         Text(t.channel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -31,10 +32,11 @@ struct MiniPlayer: View {
                         }.frame(width: 44, height: 44)
                     }.buttonStyle(.plain)
                 }
-                .padding(.leading, 6).padding(.vertical, 6)
-                ProgressLine().frame(height: 2).padding(.horizontal, 8).padding(.bottom, 1)
+                .padding(.leading, glass ? 12 : 6).padding(.trailing, glass ? 6 : 0).padding(.vertical, glass ? 0 : 6)
+                .frame(maxHeight: glass ? .infinity : nil)
+                ProgressLine().frame(height: 2).padding(.horizontal, glass ? 24 : 8).padding(.bottom, 1)
             }
-            .background(panel, in: RoundedRectangle(cornerRadius: 10))
+            .background(glass ? Color.clear : panel, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
             .onTapGesture(perform: onOpen)
             .gesture(DragGesture(minimumDistance: 20).onEnded { v in
