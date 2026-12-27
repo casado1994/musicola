@@ -203,7 +203,6 @@ final class Player: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: rate,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
-            MPNowPlayingInfoPropertyIsLiveStream: false,
         ]
         let d = duration > 0 ? duration : (t.duration ?? 0)
         if d > 0 { info[MPMediaItemPropertyPlaybackDuration] = d }
@@ -211,9 +210,7 @@ final class Player: ObservableObject {
         np = (pos, rate, d, Date())
         npWrites += 1
         center.nowPlayingInfo = info
-        // mientras carga la siguiente sigue «sonando»: el botón no salta a pausa en cada cambio
-        let state: MPNowPlayingPlaybackState = isPlaying || (isLoading && !userPaused) ? .playing : .paused
-        if center.playbackState != state { center.playbackState = state }
+        center.playbackState = isPlaying ? .playing : .paused
         if artworkFor != t.id, let url = t.bigThumbURL {
             artworkFor = t.id
             artwork = nil
