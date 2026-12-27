@@ -16,7 +16,8 @@ jobs:
       - name: build
         run: |
           set -o pipefail
-          for d in "$PWD"; do
+          git worktree add /tmp/old c4af160
+          for d in "$PWD" /tmp/old; do
             cd $d/ios && xcodegen generate -q
             xcodebuild -project Musicola.xcodeproj -scheme Musicola -configuration Debug -sdk iphonesimulator \
               -destination 'generic/platform=iOS Simulator' -derivedDataPath simbuild ARCHS=x86_64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- build | xcbeautify | tail -3
@@ -37,18 +38,18 @@ jobs:
           P=$(osascript -e 'tell application "System Events" to tell process "Simulator" to get position of (first window whose name contains "CarPlay")'); echo "pos $P"
           X=$(( $(echo $P | cut -d, -f1) + 210 )); Y=$(( $(echo $P | cut -d, -f2) + 111 ))
           WX=$(( X - 210 )); WY=$(( Y - 111 ))
-          go() { tag=$1; app=$2; n=$3; shift 3
+          go() { tag=$1; app=$2; n=$3; wait=$4; shift 4
+            cliclick c:$((WX+30)),$((WY+270)); sleep 4
             xcrun simctl terminate $UDID com.musicola.ios 2>/dev/null || true
-            xcrun simctl install $UDID $app; codesign -d --entitlements - $app 2>&1 | tail -3
-            sleep 4; screencapture -x $tag-00casa.png
+            sleep 4; xcrun simctl install $UDID $app
             xcrun simctl launch $UDID com.musicola.ios "$@"
-            sleep 8; cliclick c:$X,$Y; sleep 1; cliclick c:$X,$Y
-            for i in $(seq 1 $n); do sleep 3; screencapture -x $tag-$(printf %02d $i).png; done
-            # volver a la pantalla de inicio de CarPlay
-            cliclick c:$((WX+30)),$((WY+270)); sleep 3; screencapture -x $tag-99casa.png; }
+            sleep $wait; screencapture -x $tag-00casa.png; cliclick c:$X,$Y; sleep 1
+            for i in $(seq 1 $n); do sleep 3; screencapture -x $tag-$(printf %02d $i).png; done; }
           O=simbuild/Build/Products/Debug-iphonesimulator/Musicola.app
-          go c-barra ../$O 34 -demo -testhls -testbar -full
-          cliclick c:$((WX+117)),$((WY+234)); sleep 6; screencapture -x d-app.png
+          go c-tarde ../$O 26 22 -demo -testhls -testbar -full
+          go d-pronto ../$O 7 4 -demo -testhls -full
+          go e-viejapronto /tmp/old/ios/$O 7 4 -demo -testhls -full
+          go f-viejatarde /tmp/old/ios/$O 7 22 -demo -testhls -full
           sleep 10
       - if: always()
         env: { GH_TOKEN: "${{ github.token }}" }
