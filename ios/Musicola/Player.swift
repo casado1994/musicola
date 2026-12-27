@@ -63,6 +63,11 @@ final class Player: ObservableObject {
     private var itemObservers: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
     private var loadToken = UUID()
+    /// Carga a la que pertenece lo que el reproductor tiene puesto. Al cambiar de canción, hasta que
+    /// entra la nueva, el reproductor sigue informando del minuto y la duración de la ANTERIOR:
+    /// no hay que hacerle caso (la barra de la nueva se iba al final, sobre todo en CarPlay).
+    private var itemToken: UUID?
+    private var itemIsCurrent: Bool { itemToken == loadToken }
     private var played: [String] = []
     private var radioLoading = false
     private var saveTask: Task<Void, Never>?
@@ -80,7 +85,7 @@ final class Player: ObservableObject {
                     API.debug(["cancion": String(c.title.prefix(40)), "motor": "app iPhone", "prueba": "pasa del minuto: \(Int(self.position)) s"])
                 }
                 // El tiempo es el que da el reproductor, sin correcciones.
-                if let item = self.player.currentItem, item.status == .readyToPlay {
+                if let item = self.player.currentItem, self.itemIsCurrent, item.status == .readyToPlay {
                     let d = item.duration.seconds
                     if d.isFinite, d > 0 {
                         self.duration = d
@@ -163,7 +168,7 @@ final class Player: ObservableObject {
     private var npPending = false
     private var npConfirm = false
     private(set) var npWrites = 0
-    private var rateNow: Double { player.timeControlStatus == .playing && !seeking ? 1.0 : 0.0 }
+    private var rateNow: Double { player.timeControlStatus == .playing && !seeking && itemIsCurrent ? 1.0 : 0.0 }
     /// Lo que está marcando ahora mismo la pantalla de bloqueo / CarPlay según lo último enviado
     var npShown: Double { np.pos + Date().timeIntervalSince(np.at) * np.rate }
 
@@ -254,6 +259,8 @@ final class Player: ObservableObject {
 
     func playIndex(_ i: Int, autoplay: Bool = true) {
         guard queue.indices.contains(i) else { return }
+        itemToken = nil // lo que suena ya no es la canción actual
+        clock.rate = 0
         index = i
         let t = queue[i]
         position = 0
@@ -297,6 +304,7 @@ final class Player: ObservableObject {
         seeking = at > 1 // hasta llegar al punto de partida no se hace caso al reloj del reproductor
         // Que iOS no duerma la app mientras prepara la siguiente (iPhone bloqueado, CarPlay)
         let bg = UIApplication.shared.beginBackgroundTask(withName: "musicola-carga")
+        clock.rate = 0
         player.pause()
         // Contador a cero (o donde toque) desde el primer momento, no el de la canción anterior
         position = at
@@ -353,6 +361,7 @@ final class Player: ObservableObject {
             timing = Timing(id: t.id, start: start, resolve: resolveMs, index: indexMs, source: source)
             observe(item, track: t, at: at)
             player.replaceCurrentItem(with: item)
+            itemToken = token
             // Vigilante: si la lista HLS del iPhone no suena en 7 s, se prueba la siguiente forma
             if autoplay && source == .hls {
                 Task {
@@ -552,7 +561,7 @@ final class Player: ObservableObject {
         // Este aviso llega cada segundo; si ha faltado un rato, es que iOS durmió la app
         if Date().timeIntervalSince(lastTick) > 5, player.timeControlStatus == .paused { suspended = true }
         lastTick = Date()
-        guard let item = player.currentItem, item !== endedItem, let t = current, !seeking else { wdStuck = 0; return }
+        guard let item = player.currentItem, item !== endedItem, let t = current, !seeking, itemIsCurrent else { wdStuck = 0; return }
         let raw = player.currentTime().seconds
         guard raw.isFinite else { return }
         let pos = raw
@@ -602,7 +611,7 @@ final class Player: ObservableObject {
 
     /// Ritmo de la barra: avanza solo si de verdad suena
     private func syncRate() {
-        let r = (player.timeControlStatus == .playing && !seeking) ? 1.0 : 0.0
+        let r = (player.timeControlStatus == .playing && !seeking && itemIsCurrent) ? 1.0 : 0.0
         if r != clock.rate { position = clock.now(); clock.rate = r }
     }
 
