@@ -53,7 +53,7 @@ jobs:
       - name: Capturas en el simulador
         working-directory: ios
         continue-on-error: true
-        timeout-minutes: 25
+        timeout-minutes: 30
         run: |
           set -o pipefail
           xcodebuild -project Musicola.xcodeproj -scheme Musicola -configuration Debug \
@@ -73,6 +73,8 @@ jobs:
           xcrun simctl launch "$UDID" com.musicola.ios -demo -testhls
           sleep 95
           xcrun simctl io "$UDID" screenshot "shots/0-sonando.png"
+          xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testfail
+          sleep 70
           xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testend
           sleep 35
           xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testresume
@@ -86,6 +88,12 @@ jobs:
           shot 4-cola -demo -tab queue
           shot 5-listas -demo -tab lists
           shot 6-favoritos -demo -tab favs
+          # Con el texto grande, como lo usa el dueño de la app
+          xcrun simctl ui "$UDID" content_size extra-extra-extra-large
+          shot 7-grande-inicio -demo
+          shot 8-grande-lista -demo -openlist
+          shot 9-grande-reproductor -demo -full
+          shot 9b-grande-buscar -demo -tab search
 
       - name: Subir capturas
         if: always()

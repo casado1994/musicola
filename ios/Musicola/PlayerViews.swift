@@ -59,8 +59,7 @@ struct FullPlayerView: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.23, green: 0.11, blue: 0.16), bg], startPoint: .top, endPoint: .center)
-                .ignoresSafeArea()
+            ArtBackdrop(url: p.current?.thumbURL)
             if let t = p.current {
                 VStack(spacing: 0) {
                     top
@@ -86,13 +85,14 @@ struct FullPlayerView: View {
 
     private var top: some View {
         HStack {
-            Button(action: onClose) { Image(systemName: "chevron.down").font(.title2).frame(width: 44, height: 44) }
+            Button(action: onClose) { Image(systemName: "chevron.down").font(.system(size: 19, weight: .semibold)).glassCircle() }
             Spacer()
             Text("SONANDO AHORA").font(.caption).foregroundStyle(.secondary).kerning(1)
             Spacer()
-            Button(action: onQueue) { Image(systemName: "list.bullet").font(.title3).frame(width: 44, height: 44) }
+            Button(action: onQueue) { Image(systemName: "list.bullet").font(.system(size: 18, weight: .semibold)).glassCircle() }
         }
         .foregroundStyle(.primary)
+        .buttonStyle(.plain)
     }
 
     private func art(_ t: Track) -> some View {
@@ -101,7 +101,7 @@ struct FullPlayerView: View {
             .overlay {
                 AsyncImage(url: t.bigThumbURL) { img in img.resizable().scaledToFill() } placeholder: { panel }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .clipShape(RoundedRectangle(cornerRadius: 18))
             .shadow(color: .black.opacity(0.5), radius: 20, y: 12)
             .padding(.vertical, 12)
     }
@@ -114,11 +114,13 @@ struct FullPlayerView: View {
                     Text(t.channel).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                ShareLink(item: API.shareURL(t)) { Image(systemName: "square.and.arrow.up").font(.title3).foregroundStyle(.secondary) }
-                    .frame(width: 40, height: 40)
+                ShareLink(item: API.shareURL(t)) {
+                    Image(systemName: "square.and.arrow.up").font(.system(size: 18, weight: .medium)).foregroundStyle(.white).glassCircle()
+                }.buttonStyle(.plain)
                 Button { p.toggleFav(t) } label: {
-                    Image(systemName: p.isFav(t) ? "heart.fill" : "heart").font(.title2).foregroundStyle(p.isFav(t) ? accent : .secondary)
-                }.frame(width: 40, height: 40)
+                    Image(systemName: p.isFav(t) ? "heart.fill" : "heart").font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(p.isFav(t) ? accent : .white).glassCircle()
+                }.buttonStyle(.plain)
             }
             SeekBar()
             HStack {
@@ -127,11 +129,13 @@ struct FullPlayerView: View {
                 Button { p.previous() } label: { Image(systemName: "backward.fill").font(.title) }
                 Spacer()
                 Button { p.togglePlay() } label: {
-                    ZStack {
-                        Circle().fill(.white).frame(width: 68, height: 68)
-                        if p.isLoading && !p.isPlaying { ProgressView().tint(.black) }
-                        else { Image(systemName: p.isPlaying ? "pause.fill" : "play.fill").font(.title).foregroundStyle(.black) }
+                    Group {
+                        if p.isLoading && !p.isPlaying { ProgressView().tint(.white) }
+                        else { Image(systemName: p.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 30)).foregroundStyle(.white) }
                     }
+                    .frame(width: 72, height: 72)
+                    .contentShape(Circle())
+                    .glass(Circle(), interactive: true, fallback: Color.white.opacity(0.18))
                 }
                 Spacer()
                 Button { p.next() } label: { Image(systemName: "forward.fill").font(.title) }
@@ -150,8 +154,12 @@ struct FullPlayerView: View {
             .padding(.top, 4)
             HStack {
                 Spacer()
-                Button { addTarget = t } label: { Label("Añadir a una lista", systemImage: "text.badge.plus").font(.footnote) }
-                    .foregroundStyle(.secondary)
+                Button { addTarget = t } label: { 
+                    Label("Añadir a una lista", systemImage: "text.badge.plus").font(.footnote.weight(.medium)).lineLimit(1)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .glass(Capsule(), interactive: true, fallback: Color.clear)
+                }.buttonStyle(.plain)
                 Spacer()
             }
             .padding(.top, 8)

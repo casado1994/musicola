@@ -145,7 +145,7 @@ struct ToastView: View {
     var body: some View {
         if let msg = p.toast {
             Text(msg).font(.subheadline).padding(.horizontal, 14).padding(.vertical, 9)
-                .background(Color(white: 0.2), in: Capsule())
+                .glass(Capsule(), fallback: Color(white: 0.2))
                 .transition(.opacity)
                 .task(id: msg) {
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -334,10 +334,11 @@ struct HomeView: View {
             }
             .padding(.bottom, 20)
         }
+        .background(LinearGradient(colors: [accent.opacity(0.16), .clear], startPoint: .top, endPoint: .center).ignoresSafeArea())
         // Sin título: la pantalla empieza directamente por el contenido
         .toolbar(.hidden, for: .navigationBar)
         .safeAreaInset(edge: .top, spacing: 0) {
-            Color.clear.frame(height: 4).background(.black.opacity(0.8)) // la hora se lee al desplazar
+            Color.clear.frame(height: 4).background(.ultraThinMaterial.opacity(0.9)) // la hora se lee al desplazar
         }
         .navigationDestination(for: YtList.self) { YtPlaylistView(list: $0) }
         .navigationDestination(for: Playlist.self) { PlaylistView(pid: $0.id) }
@@ -360,7 +361,7 @@ struct HomeCard: View {
             if let image { Thumb(url: image, size: 56) }
             else if let icon {
                 Image(systemName: icon).font(.title2).foregroundStyle(accent).frame(width: 56, height: 56)
-                    .background(bg, in: RoundedRectangle(cornerRadius: 8))
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).fontWeight(.semibold).lineLimit(1)
@@ -368,12 +369,15 @@ struct HomeCard: View {
             }
             Spacer()
             Button(action: onAction) {
-                Image(systemName: action).font(.title3).foregroundStyle(.black).frame(width: 44, height: 44).background(accent, in: Circle())
+                Image(systemName: action).font(.title3).foregroundStyle(.white).frame(width: 44, height: 44)
+                    .glass(Circle(), tint: accent, interactive: true, fallback: accent)
             }.buttonStyle(.plain)
         }
         .padding(10)
-        .background(gradient ? AnyShapeStyle(LinearGradient(colors: [accent.opacity(0.28), panel], startPoint: .leading, endPoint: .trailing))
-                             : AnyShapeStyle(panel), in: RoundedRectangle(cornerRadius: 14))
+        .contentShape(Rectangle())
+        .glass(RoundedRectangle(cornerRadius: 22), tint: gradient ? accent.opacity(0.22) : nil,
+               fallback: gradient ? AnyShapeStyle(LinearGradient(colors: [accent.opacity(0.28), panel], startPoint: .leading, endPoint: .trailing))
+                                  : AnyShapeStyle(panel))
         .padding(.horizontal, 16).padding(.top, 10)
         .onTapGesture(perform: onTap)
     }
@@ -410,7 +414,7 @@ struct SearchView: View {
                     }.buttonStyle(.plain)
                 }
             }
-            .padding(10).background(panel, in: RoundedRectangle(cornerRadius: 12)).padding(.horizontal, 16).padding(.top, 8)
+            .padding(.horizontal, 14).padding(.vertical, 12).glass(Capsule(), interactive: true, fallback: panel).padding(.horizontal, 16).padding(.top, 8)
             Picker("", selection: $mode) {
                 ForEach(SearchMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
@@ -537,13 +541,14 @@ struct ArtistMixCard: View {
                 preparing = true
                 Task { await p.playMix(artist); preparing = false }
             } label: {
-                Group { if preparing { ProgressView().tint(.black) } else { Image(systemName: "play.fill") } }
-                    .foregroundStyle(.black).frame(width: 44, height: 44).background(accent, in: Circle())
+                Group { if preparing { ProgressView().tint(.white) } else { Image(systemName: "play.fill") } }
+                    .foregroundStyle(.white).frame(width: 44, height: 44)
+                    .glass(Circle(), tint: accent, interactive: true, fallback: accent)
             }.buttonStyle(.plain)
         }
         .padding(10)
-        .background(LinearGradient(colors: [accent.opacity(0.3), panel], startPoint: .leading, endPoint: .trailing),
-                    in: RoundedRectangle(cornerRadius: 14))
+        .glass(RoundedRectangle(cornerRadius: 22), tint: accent.opacity(0.22),
+               fallback: LinearGradient(colors: [accent.opacity(0.3), panel], startPoint: .leading, endPoint: .trailing))
     }
 }
 
@@ -768,8 +773,8 @@ struct PlayButtons: View {
                 Button(action: onSave) {
                     Image(systemName: "plus").font(.system(size: 18, weight: .semibold))
                         .frame(width: 46, height: 46)
-                        .background(Color.white.opacity(0.1), in: Circle())
                         .foregroundStyle(.primary)
+                        .glass(Circle(), interactive: true, fallback: Color.white.opacity(0.1))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Guardar en tus listas")
@@ -787,8 +792,8 @@ struct PlayButtons: View {
             .font(.system(size: 16, weight: .semibold))
             .frame(maxWidth: .infinity, minHeight: 46)
             .padding(.horizontal, 8)
-            .foregroundStyle(filled ? Color.black : accent)
-            .background(filled ? accent : accent.opacity(0.15), in: Capsule())
+            .foregroundStyle(filled ? Color.white : accent)
+            .glass(Capsule(), tint: filled ? accent : nil, interactive: true, fallback: filled ? accent : accent.opacity(0.15))
         }
         .buttonStyle(.plain)
     }

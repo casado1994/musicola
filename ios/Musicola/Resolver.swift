@@ -45,6 +45,8 @@ actor Resolver {
     }
 
     func invalidate(_ id: String) { cache[id] = nil }
+    /// Al cambiar de red ya no vale ninguna dirección guardada
+    func invalidateAll() { cache.removeAll() }
 
     private var errors: [String] = []
     private func note(_ e: String) { errors.append(String(e.prefix(120))) }

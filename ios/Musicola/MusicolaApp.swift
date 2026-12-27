@@ -54,6 +54,17 @@ enum DemoData {
             }
             return
         }
+        // Prueba de YouTube dejando de entregar a mitad de canción (-testfail, con -testhls)
+        if ProcessInfo.processInfo.arguments.contains("-testfail") {
+            p.queue = tracks
+            p.playIndex(0)
+            Task {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                API.debug(["motor": "app iPhone", "cancion": "prueba corte",
+                           "prueba": "tras 60 s va por \(Int(p.position)) s de «\(p.current?.title ?? "-")»; sonando=\(p.isPlaying)"])
+            }
+            return
+        }
         // Prueba de fin de canción (-testend): salta al final y comprueba que empieza la siguiente
         if ProcessInfo.processInfo.arguments.contains("-testend") {
             p.queue = tracks

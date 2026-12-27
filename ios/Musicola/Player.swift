@@ -95,6 +95,15 @@ final class Player: ObservableObject {
         setupSession()
         setupRemote()
         startWatchdog()
+        NetWatch.shared.start {
+            print("[musicola] cambio de red")
+            API.session.flush {}
+            Hls.shared.networkChanged()
+            Task { @MainActor in
+                await Resolver.shared.invalidateAll()
+                Player.shared.iphoneBlockedUntil = .distantPast
+            }
+        }
         if let c = current { prepare(c.id) } // «Seguir escuchando» lista para sonar al momento
     }
 
@@ -346,8 +355,15 @@ final class Player: ObservableObject {
     private func fallback(_ t: Track, reason: String) {
         guard current?.id == t.id else { return }
         let cur = attempt[t.id] ?? .hls
-        report(t, extra: ["fallo": "\(cur.name): \(reason)"])
-        if cur == .hls && !hlsRetried.contains(t.id) {
+        report(t, extra: ["fallo": "\(cur.name): \(reason)" + (Hls.shared.failure(t.id).map { " (\($0))" } ?? "")])
+        let dead = cur == .hls ? Hls.shared.failure(t.id) : nil
+        if let dead {
+            // YouTube ha dejado de dar el audio a este iPhone: al servidor sin más intentos, y las
+            // siguientes también durante un rato (o hasta que cambie la red)
+            print("[musicola] YouTube no entrega (\(dead)): servidor")
+            iphoneBlockedUntil = Date().addingTimeInterval(180)
+        }
+        if cur == .hls && dead == nil && !hlsRetried.contains(t.id) {
             // un segundo intento con el servidor interno recién abierto (iOS puede habérselo cerrado)
             hlsRetried.insert(t.id)
             LocalServer.shared.restart()
@@ -518,6 +534,9 @@ final class Player: ObservableObject {
                 print("[musicola] atascada al final (\(Int(left)) s): siguiente")
                 endedItem = item; wdStuck = 0
                 trackEnded()
+            } else if wdStuck >= 1, (attempt[t.id] ?? .hls) == .hls, Hls.shared.failure(t.id) != nil {
+                wdStuck = 0
+                fallback(t, reason: "YouTube dejó de entregar el audio en \(Int(pos)) s")
             } else if wdStuck >= 12 && pos > 1 {
                 print("[musicola] atascada a mitad: se recarga")
                 wdStuck = 0
