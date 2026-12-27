@@ -26,6 +26,7 @@ jobs:
         working-directory: ios
         timeout-minutes: 30
         run: |
+          set +e
           mkdir -p shots; cd shots
           UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next(x["udid"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")))')
           xcrun simctl boot $UDID; xcrun simctl bootstatus $UDID -b | tail -1
@@ -38,13 +39,14 @@ jobs:
           P=$(osascript -e 'tell application "System Events" to tell process "Simulator" to get position of (first window whose name contains "CarPlay")'); echo "pos $P"
           X=$(( $(echo $P | cut -d, -f1) + 210 )); Y=$(( $(echo $P | cut -d, -f2) + 111 ))
           WX=$(( X - 210 )); WY=$(( Y - 111 ))
+          cap() { for k in 1 2 3; do screencapture -x $1 && return 0; sleep 1; done; return 0; }
           go() { tag=$1; app=$2; n=$3; wait=$4; shift 4
             cliclick c:$((WX+30)),$((WY+270)); sleep 4
             xcrun simctl terminate $UDID com.musicola.ios 2>/dev/null || true
             sleep 4; xcrun simctl install $UDID $app
             xcrun simctl launch $UDID com.musicola.ios "$@"
-            sleep $wait; screencapture -x $tag-00casa.png; cliclick c:$X,$Y; sleep 1
-            for i in $(seq 1 $n); do sleep 3; screencapture -x $tag-$(printf %02d $i).png; done; }
+            sleep $wait; cap $tag-00casa.png; cliclick c:$X,$Y; sleep 1
+            for i in $(seq 1 $n); do sleep 3; cap $tag-$(printf %02d $i).png; done; }
           O=simbuild/Build/Products/Debug-iphonesimulator/Musicola.app
           go c-tarde ../$O 26 22 -demo -testhls -testbar -full
           go d-pronto ../$O 7 4 -demo -testhls -full
