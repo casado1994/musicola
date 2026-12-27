@@ -454,6 +454,13 @@ final class Player: ObservableObject {
     }
 
     private func trackEnded() {
+        // Si faltan trozos, el reproductor de Apple da la canción por acabada a mitad: en ese caso
+        // no se salta a la siguiente, se sigue desde el mismo punto con el audio del servidor.
+        if let t = current, (attempt[t.id] ?? .hls) == .hls, let real = Hls.shared.expected(t.id), real - position > 8 {
+            endedItem = nil
+            fallback(t, reason: "se cortó en \(Int(position)) s de \(Int(real))")
+            return
+        }
         if repeatMode == 2 {
             endedItem = nil
             seek(0); player.play(); return
@@ -498,6 +505,7 @@ final class Player: ObservableObject {
         load(t, autoplay: true, at: position)
     }
 
+    var sourceName: String { current.flatMap { attempt[$0.id]?.name } ?? "-" }
     /// Solo para la prueba automática: deja la app como si iOS la hubiera dormido
     func simulateSleep() { LocalServer.shared.restart(); suspended = true }
 

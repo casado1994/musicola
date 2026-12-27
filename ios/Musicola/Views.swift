@@ -337,13 +337,22 @@ struct HomeView: View {
         .background(LinearGradient(colors: [accent.opacity(0.16), .clear], startPoint: .top, endPoint: .center).ignoresSafeArea())
         // Sin título: la pantalla empieza directamente por el contenido
         .toolbar(.hidden, for: .navigationBar)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            Color.clear.frame(height: 4).background(.ultraThinMaterial.opacity(0.9)) // la hora se lee al desplazar
-        }
+        .modifier(StatusBarShade())
         .navigationDestination(for: YtList.self) { YtPlaylistView(list: $0) }
         .navigationDestination(for: Playlist.self) { PlaylistView(pid: $0.id) }
         .task { await home.load() }
         .refreshable { await home.load() }
+    }
+}
+
+/// Para que la hora se lea al desplazar el inicio: en iOS 26, el difuminado del sistema
+struct StatusBarShade: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.safeAreaBar(edge: .top, spacing: 0) { Color.clear.frame(height: 1) }
+        } else {
+            content.safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 4).background(.black.opacity(0.8)) }
+        }
     }
 }
 

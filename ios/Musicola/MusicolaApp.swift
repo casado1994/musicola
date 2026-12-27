@@ -61,7 +61,7 @@ enum DemoData {
             Task {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
                 API.debug(["motor": "app iPhone", "cancion": "prueba corte",
-                           "prueba": "tras 60 s va por \(Int(p.position)) s de «\(p.current?.title ?? "-")»; sonando=\(p.isPlaying)"])
+                           "prueba": "tras 60 s va por \(Int(p.position)) s de «\(p.current?.title ?? "-")» (\(p.sourceName)); sonando=\(p.isPlaying)"])
             }
             return
         }
