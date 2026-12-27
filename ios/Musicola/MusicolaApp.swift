@@ -65,6 +65,30 @@ enum DemoData {
             }
             return
         }
+        // Prueba de la barra de CarPlay / bloqueo (-testbar, con -testhls): lo que marca frente a lo real
+        if ProcessInfo.processInfo.arguments.contains("-testbar") {
+            p.queue = tracks
+            p.playIndex(0)
+            Task {
+                var worst = 0.0, log: [String] = []
+                @MainActor func watch(_ name: String, _ secs: Int) async {
+                    let w0 = p.npWrites
+                    for s in 0..<secs {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        if s >= 5, p.clock.rate > 0 { worst = max(worst, abs(p.npShown - p.clock.now())) }
+                    }
+                    log.append("\(name): \(p.npWrites - w0) avisos, marca \(Int(p.npShown)) real \(Int(p.clock.now())) de \(Int(p.duration))")
+                }
+                await watch("inicio", 30)
+                p.seek(200); await watch("salto a 200", 20)
+                p.pause(); await watch("pausa", 6)
+                p.play(); await watch("reanudar", 14)
+                p.next(); await watch("siguiente", 40)
+                API.debug(["motor": "app iPhone", "cancion": "prueba barra",
+                           "prueba": log.joined(separator: " | ") + " | peor desvío \(String(format: "%.2f", worst)) s"])
+            }
+            return
+        }
         // Prueba de fin de canción (-testend): salta al final y comprueba que empieza la siguiente
         if ProcessInfo.processInfo.arguments.contains("-testend") {
             p.queue = tracks

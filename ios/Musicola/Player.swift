@@ -154,40 +154,66 @@ final class Player: ObservableObject {
     private var artworkFor: String?
     private var artwork: MPMediaItemArtwork?
 
-    /// Lo último que se dio a la pantalla de bloqueo (posición, ritmo, duración, cuándo): ella
-    /// cuenta sola a partir de ahí, así que se corrige si se separa de lo real.
+    // Pantalla de bloqueo y CarPlay cuentan solos a partir de lo último que se les dio (posición,
+    // ritmo y duración). CarPlay limita los avisos: si llegan muchos seguidos (como pasaba en cada
+    // cambio de canción) descarta algunos y se queda con la barra mal. Por eso:
+    //  · los cambios de un mismo momento se juntan en un solo aviso, el último, que es el bueno
+    //  · se repite a los 3 s de cada cambio y luego cada 15 s, por si CarPlay descartó alguno
     private var np: (pos: Double, rate: Double, dur: Double, at: Date) = (0, 0, 0, .distantPast)
-    private var rateNow: Double { player.timeControlStatus == .playing ? 1.0 : 0.0 }
+    private var npPending = false
+    private var npConfirm = false
+    private(set) var npWrites = 0
+    private var rateNow: Double { player.timeControlStatus == .playing && !seeking ? 1.0 : 0.0 }
+    /// Lo que está marcando ahora mismo la pantalla de bloqueo / CarPlay según lo último enviado
+    var npShown: Double { np.pos + Date().timeIntervalSince(np.at) * np.rate }
 
+    /// Cada medio segundo: ¿hay que corregir o repetir?
     private func syncNowPlayingIfNeeded() {
-        guard current != nil else { return }
-        let expected = np.pos + Date().timeIntervalSince(np.at) * np.rate
+        guard current != nil, !seeking else { return }
         let d = duration > 0 ? duration : (current?.duration ?? 0)
-        if abs(expected - position) > 1.5 || abs(d - np.dur) > 0.5 || rateNow != np.rate {
+        let age = Date().timeIntervalSince(np.at)
+        if abs(npShown - clock.now()) > 1 || abs(d - np.dur) > 0.5 || rateNow != np.rate {
             updateNowPlaying()
+        } else if rateNow > 0, (npConfirm && age > 3) || age > 15 {
+            npConfirm = false
+            writeNowPlaying()
         }
     }
 
     func updateNowPlaying() {
-        guard let t = current else {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            return
+        guard !npPending else { return }
+        npPending = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            self.npPending = false
+            self.npConfirm = true
+            self.writeNowPlaying()
         }
+    }
+
+    private func writeNowPlaying() {
+        let center = MPNowPlayingInfoCenter.default()
+        guard let t = current else { center.nowPlayingInfo = nil; return }
+        let pos = clock.now(), rate = rateNow
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: t.title,
             MPMediaItemPropertyArtist: t.channel,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: pos,
             // solo avanza cuando de verdad suena (no mientras carga)
-            MPNowPlayingInfoPropertyPlaybackRate: rateNow,
+            MPNowPlayingInfoPropertyPlaybackRate: rate,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyIsLiveStream: false,
         ]
         let d = duration > 0 ? duration : (t.duration ?? 0)
         if d > 0 { info[MPMediaItemPropertyPlaybackDuration] = d }
-        np = (position, rateNow, d, Date())
         if artworkFor == t.id, let a = artwork { info[MPMediaItemPropertyArtwork] = a }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+        np = (pos, rate, d, Date())
+        npWrites += 1
+        center.nowPlayingInfo = info
+        // mientras carga la siguiente sigue «sonando»: el botón no salta a pausa en cada cambio
+        let state: MPNowPlayingPlaybackState = isPlaying || (isLoading && !userPaused) ? .playing : .paused
+        if center.playbackState != state { center.playbackState = state }
         if artworkFor != t.id, let url = t.bigThumbURL {
             artworkFor = t.id
             artwork = nil
