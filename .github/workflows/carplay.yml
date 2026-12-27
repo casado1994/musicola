@@ -1,0 +1,51 @@
+name: Prueba CarPlay
+on:
+  push:
+    branches: [carplay-test]
+jobs:
+  t:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen cliclick && cd ios && xcodegen generate
+      - name: build
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild -project Musicola.xcodeproj -scheme Musicola -configuration Debug -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath simbuild ARCHS=x86_64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO build | xcbeautify | tail -5
+      - name: run
+        working-directory: ios
+        run: |
+          mkdir -p shots; cd shots
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next(x["udid"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")))')
+          defaults write com.apple.iphonesimulator CarPlay -bool YES
+          defaults write com.apple.iphonesimulator CarPlayExtraOptions -bool NO
+          xcrun simctl boot $UDID; xcrun simctl bootstatus $UDID -b | tail -1
+          open -a Simulator; sleep 40
+          xcrun simctl install $UDID ../simbuild/Build/Products/Debug-iphonesimulator/Musicola.app
+          osascript -e 'tell application "Simulator" to activate' || true
+          osascript -e 'tell application "System Events" to tell process "Simulator" to get name of every menu item of menu 1 of menu item "External Displays" of menu 1 of menu bar item "I/O" of menu bar 1' || true
+          osascript -e 'tell application "System Events" to tell process "Simulator" to click menu item "CarPlay" of menu 1 of menu item "External Displays" of menu 1 of menu bar item "I/O" of menu bar 1' || true
+          sleep 25
+          osascript -e 'tell application "System Events" to tell process "Simulator" to get {name, position, size} of every window' || true
+          xcrun simctl io $UDID enumerate | grep -iE "port|display class|Default width|Default height|UUID" | head -40 || true
+          screencapture -x mac0.png || true
+          xcrun simctl io $UDID screenshot --display=external car0.png || true
+          xcrun simctl launch $UDID com.musicola.ios -demo -testhls -testbar
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
+            sleep 9
+            date +%T.%N
+            xcrun simctl io $UDID screenshot --display=external car$i.png 2>&1 | tail -1 || true
+            xcrun simctl io $UDID screenshot phone$i.png 2>&1 | tail -1 || true
+          done
+          screencapture -x mac1.png || true
+          sleep 15
+      - if: always()
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          cd ios/shots && zip -q ../../carplay.zip *.png && cd ../..
+          gh release delete carplay-test -y --cleanup-tag -R ${{ github.repository }} || true
+          gh release create carplay-test carplay.zip --prerelease --latest=false --notes prueba --target carplay-test -R ${{ github.repository }}
