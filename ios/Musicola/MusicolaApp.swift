@@ -71,7 +71,7 @@ enum DemoData {
             p.playIndex(0)
             Task {
                 var worst = 0.0, log: [String] = []
-                func watch(_ name: String, _ secs: Int) async {
+                @MainActor func watch(_ name: String, _ secs: Int) async {
                     let w0 = p.npWrites
                     for s in 0..<secs {
                         try? await Task.sleep(nanoseconds: 1_000_000_000)

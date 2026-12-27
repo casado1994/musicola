@@ -9,7 +9,10 @@ jobs:
     permissions: { contents: write }
     steps:
       - uses: actions/checkout@v4
-      - run: brew install xcodegen cliclick && cd ios && xcodegen generate
+      - run: |
+          (curl -fsSL -o /tmp/xg.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip && unzip -q /tmp/xg.zip -d /tmp/xg && /tmp/xg/xcodegen/bin/xcodegen --version && echo /tmp/xg/xcodegen/bin >> "$GITHUB_PATH") || brew install xcodegen
+          brew install cliclick || true
+      - run: cd ios && xcodegen generate
       - name: build
         working-directory: ios
         run: |
