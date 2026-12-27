@@ -29,27 +29,24 @@ jobs:
           mkdir -p shots; cd shots
           UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next(x["udid"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")))')
           xcrun simctl boot $UDID; xcrun simctl bootstatus $UDID -b | tail -1
-          open -a Simulator; sleep 40
-          osascript -e 'tell application "Simulator" to activate' || true
-          osascript -e 'tell application "System Events" to tell process "Simulator" to click menu item "CarPlay" of menu 1 of menu item "External Displays" of menu 1 of menu bar item "I/O" of menu bar 1' || true
-          sleep 20
-          osascript -e 'tell application "System Events" to tell process "Simulator" to set position of (first window whose name contains "CarPlay") to {1200, 100}' || true
-          sleep 2
-          P=$(osascript -e 'tell application "System Events" to tell process "Simulator" to get position of (first window whose name contains "CarPlay")'); echo "pos $P"
-          X=$(( $(echo $P | cut -d, -f1) + 210 )); Y=$(( $(echo $P | cut -d, -f2) + 111 ))
-          WX=$(( X - 210 )); WY=$(( Y - 111 ))
-          cap() { for k in 1 2 3; do screencapture -x $1 && return 0; sleep 1; done; return 0; }
-          go() { tag=$1; app=$2; n=$3; wait=$4; shift 4
-            cliclick c:$((WX+30)),$((WY+270)); sleep 4
-            xcrun simctl terminate $UDID com.musicola.ios 2>/dev/null || true
-            sleep 4; xcrun simctl install $UDID $app
-            xcrun simctl launch $UDID com.musicola.ios "$@"
-            sleep $wait; cap $tag-00casa.png; cliclick c:$X,$Y; sleep 1
-            for i in $(seq 1 $n); do sleep 3; cap $tag-$(printf %02d $i).png; done; }
-          O=simbuild/Build/Products/Debug-iphonesimulator/Musicola.app
-          go c-tarde ../$O 30 20 -demo -testhls -testbar -full
-          go d-pronto ../$O 8 5 -demo -autoplay -full
-          sleep 10; ls ~/Library/Logs/DiagnosticReports | tail; for f in ~/Library/Logs/DiagnosticReports/Musicola*; do head -c 3500 "$f"; done
+          A=../simbuild/Build/Products/Debug-iphonesimulator/Musicola.app
+          xcrun simctl install $UDID $A
+          pip3 install --break-system-packages pillow >/dev/null 2>&1
+          for i in $(seq 1 30); do
+            if (( i % 3 == 0 )); then ARGS="-demo"; elif (( i % 3 == 1 )); then ARGS="-demo -testhls"; else ARGS="-demo -testhls -testend"; fi
+            T0=$(date +%s)
+            PID=$(xcrun simctl launch --terminate-running-process $UDID com.musicola.ios $ARGS | awk '{print $2}')
+            T1=$(date +%s); sleep 7
+            xcrun simctl io $UDID screenshot s.png >/dev/null 2>&1
+            M=$(python3 -c "from PIL import Image,ImageStat;im=Image.open('s.png').convert('L');w,h=im.size;print(int(ImageStat.Stat(im.crop((0,h//8,w,h))).mean[0]*10))")
+            echo "ARRANQUE $i [$ARGS] pid $PID launch $((T1-T0))s brillo $M carga $(sysctl -n vm.loadavg)"
+            if (( M < 30 )); then
+              cp s.png negro-$i.png; sudo sample $PID 2 -file negro-$i.txt >/dev/null 2>&1; echo "=== PILA $i"; sed -n '/Call graph/,/Total number/p' negro-$i.txt | grep -v "^$" | head -70
+              sleep 12; xcrun simctl io $UDID screenshot negro-$i-b.png >/dev/null 2>&1
+            fi
+            sleep $(( i % 4 ))
+          done
+          cp s.png fin.png
       - if: always()
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
