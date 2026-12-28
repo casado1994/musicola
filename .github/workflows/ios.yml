@@ -11,15 +11,14 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26-intel # Xcode 26: necesario para Liquid Glass
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
       - name: Herramientas
         run: |
           xcodebuild -version
-          # binario ya hecho: con brew, en Intel, tarda 12 minutos en compilarse
-          (curl -fsSL -o /tmp/xg.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip && unzip -q /tmp/xg.zip -d /tmp/xg && /tmp/xg/xcodegen/bin/xcodegen --version && echo /tmp/xg/xcodegen/bin >> "$GITHUB_PATH") || brew install xcodegen
+          brew install xcodegen
 
       - name: Generar el proyecto de Xcode
         working-directory: ios
@@ -54,7 +53,7 @@ jobs:
       - name: Capturas en el simulador
         working-directory: ios
         continue-on-error: true
-        timeout-minutes: 35
+        timeout-minutes: 25
         run: |
           set -o pipefail
           xcodebuild -project Musicola.xcodeproj -scheme Musicola -configuration Debug \
@@ -74,10 +73,6 @@ jobs:
           xcrun simctl launch "$UDID" com.musicola.ios -demo -testhls
           sleep 95
           xcrun simctl io "$UDID" screenshot "shots/0-sonando.png"
-          xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testbar
-          sleep 125
-          xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testfail
-          sleep 70
           xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testend
           sleep 35
           xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testresume
@@ -85,18 +80,11 @@ jobs:
           xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -autoplay
           sleep 30
           shot 1-inicio -demo
-          shot 1b-lista -demo -openlist
           shot 2-buscar -demo -tab search -q estopa
           shot 3-reproductor -demo -full
           shot 4-cola -demo -tab queue
           shot 5-listas -demo -tab lists
           shot 6-favoritos -demo -tab favs
-          # Con el texto grande, como lo usa el dueño de la app
-          xcrun simctl ui "$UDID" content_size extra-extra-extra-large
-          shot 7-grande-inicio -demo
-          shot 8-grande-lista -demo -openlist
-          shot 9-grande-reproductor -demo -full
-          shot 9b-grande-buscar -demo -tab search
 
       - name: Subir capturas
         if: always()

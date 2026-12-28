@@ -63,11 +63,6 @@ final class Player: ObservableObject {
     private var itemObservers: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
     private var loadToken = UUID()
-    /// Carga a la que pertenece lo que el reproductor tiene puesto. Al cambiar de canción, hasta que
-    /// entra la nueva, el reproductor sigue informando del minuto y la duración de la ANTERIOR:
-    /// no hay que hacerle caso (la barra de la nueva se iba al final, sobre todo en CarPlay).
-    private var itemToken: UUID?
-    private var itemIsCurrent: Bool { itemToken == loadToken }
     private var played: [String] = []
     private var radioLoading = false
     private var saveTask: Task<Void, Never>?
@@ -85,7 +80,7 @@ final class Player: ObservableObject {
                     API.debug(["cancion": String(c.title.prefix(40)), "motor": "app iPhone", "prueba": "pasa del minuto: \(Int(self.position)) s"])
                 }
                 // El tiempo es el que da el reproductor, sin correcciones.
-                if let item = self.player.currentItem, self.itemIsCurrent, item.status == .readyToPlay {
+                if let item = self.player.currentItem, item.status == .readyToPlay {
                     let d = item.duration.seconds
                     if d.isFinite, d > 0 {
                         self.duration = d
@@ -100,15 +95,6 @@ final class Player: ObservableObject {
         setupSession()
         setupRemote()
         startWatchdog()
-        NetWatch.shared.start {
-            print("[musicola] cambio de red")
-            API.session.flush {}
-            Hls.shared.networkChanged()
-            Task { @MainActor in
-                await Resolver.shared.invalidateAll()
-                Player.shared.iphoneBlockedUntil = .distantPast
-            }
-        }
         if let c = current { prepare(c.id) } // «Seguir escuchando» lista para sonar al momento
     }
 
@@ -159,63 +145,40 @@ final class Player: ObservableObject {
     private var artworkFor: String?
     private var artwork: MPMediaItemArtwork?
 
-    // Pantalla de bloqueo y CarPlay cuentan solos a partir de lo último que se les dio (posición,
-    // ritmo y duración). CarPlay limita los avisos: si llegan muchos seguidos (como pasaba en cada
-    // cambio de canción) descarta algunos y se queda con la barra mal. Por eso:
-    //  · los cambios de un mismo momento se juntan en un solo aviso, el último, que es el bueno
-    //  · se repite a los 3 s de cada cambio y luego cada 15 s, por si CarPlay descartó alguno
+    /// Lo último que se dio a la pantalla de bloqueo (posición, ritmo, duración, cuándo): ella
+    /// cuenta sola a partir de ahí, así que se corrige si se separa de lo real.
     private var np: (pos: Double, rate: Double, dur: Double, at: Date) = (0, 0, 0, .distantPast)
-    private var npPending = false
-    private var npConfirm = false
-    private(set) var npWrites = 0
-    private var rateNow: Double { player.timeControlStatus == .playing && !seeking && itemIsCurrent ? 1.0 : 0.0 }
-    /// Lo que está marcando ahora mismo la pantalla de bloqueo / CarPlay según lo último enviado
-    var npShown: Double { np.pos + Date().timeIntervalSince(np.at) * np.rate }
+    private var rateNow: Double { player.timeControlStatus == .playing ? 1.0 : 0.0 }
 
-    /// Cada medio segundo: ¿hay que corregir o repetir?
     private func syncNowPlayingIfNeeded() {
-        guard current != nil, !seeking else { return }
+        guard current != nil else { return }
+        let expected = np.pos + Date().timeIntervalSince(np.at) * np.rate
         let d = duration > 0 ? duration : (current?.duration ?? 0)
-        let age = Date().timeIntervalSince(np.at)
-        if abs(npShown - clock.now()) > 1 || abs(d - np.dur) > 0.5 || rateNow != np.rate {
+        if abs(expected - position) > 1.5 || abs(d - np.dur) > 0.5 || rateNow != np.rate {
             updateNowPlaying()
-        } else if rateNow > 0, (npConfirm && age > 3) || age > 15 {
-            npConfirm = false
-            writeNowPlaying()
         }
     }
 
     func updateNowPlaying() {
-        guard !npPending else { return }
-        npPending = true
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            self.npPending = false
-            self.npConfirm = true
-            self.writeNowPlaying()
+        guard let t = current else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
         }
-    }
-
-    private func writeNowPlaying() {
-        let center = MPNowPlayingInfoCenter.default()
-        guard let t = current else { center.nowPlayingInfo = nil; return }
-        let pos = clock.now(), rate = rateNow
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: t.title,
             MPMediaItemPropertyArtist: t.channel,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: pos,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
             // solo avanza cuando de verdad suena (no mientras carga)
-            MPNowPlayingInfoPropertyPlaybackRate: rate,
+            MPNowPlayingInfoPropertyPlaybackRate: rateNow,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         let d = duration > 0 ? duration : (t.duration ?? 0)
         if d > 0 { info[MPMediaItemPropertyPlaybackDuration] = d }
+        np = (position, rateNow, d, Date())
         if artworkFor == t.id, let a = artwork { info[MPMediaItemPropertyArtwork] = a }
-        np = (pos, rate, d, Date())
-        npWrites += 1
-        center.nowPlayingInfo = info
-        center.playbackState = isPlaying ? .playing : .paused
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
         if artworkFor != t.id, let url = t.bigThumbURL {
             artworkFor = t.id
             artwork = nil
@@ -259,8 +222,6 @@ final class Player: ObservableObject {
 
     func playIndex(_ i: Int, autoplay: Bool = true) {
         guard queue.indices.contains(i) else { return }
-        itemToken = nil // lo que suena ya no es la canción actual
-        clock.rate = 0
         index = i
         let t = queue[i]
         position = 0
@@ -304,7 +265,6 @@ final class Player: ObservableObject {
         seeking = at > 1 // hasta llegar al punto de partida no se hace caso al reloj del reproductor
         // Que iOS no duerma la app mientras prepara la siguiente (iPhone bloqueado, CarPlay)
         let bg = UIApplication.shared.beginBackgroundTask(withName: "musicola-carga")
-        clock.rate = 0
         player.pause()
         // Contador a cero (o donde toque) desde el primer momento, no el de la canción anterior
         position = at
@@ -361,7 +321,6 @@ final class Player: ObservableObject {
             timing = Timing(id: t.id, start: start, resolve: resolveMs, index: indexMs, source: source)
             observe(item, track: t, at: at)
             player.replaceCurrentItem(with: item)
-            itemToken = token
             // Vigilante: si la lista HLS del iPhone no suena en 7 s, se prueba la siguiente forma
             if autoplay && source == .hls {
                 Task {
@@ -387,15 +346,8 @@ final class Player: ObservableObject {
     private func fallback(_ t: Track, reason: String) {
         guard current?.id == t.id else { return }
         let cur = attempt[t.id] ?? .hls
-        report(t, extra: ["fallo": "\(cur.name): \(reason)" + (Hls.shared.failure(t.id).map { " (\($0))" } ?? "")])
-        let dead = cur == .hls ? Hls.shared.failure(t.id) : nil
-        if let dead {
-            // YouTube ha dejado de dar el audio a este iPhone: al servidor sin más intentos, y las
-            // siguientes también durante un rato (o hasta que cambie la red)
-            print("[musicola] YouTube no entrega (\(dead)): servidor")
-            iphoneBlockedUntil = Date().addingTimeInterval(180)
-        }
-        if cur == .hls && dead == nil && !hlsRetried.contains(t.id) {
+        report(t, extra: ["fallo": "\(cur.name): \(reason)"])
+        if cur == .hls && !hlsRetried.contains(t.id) {
             // un segundo intento con el servidor interno recién abierto (iOS puede habérselo cerrado)
             hlsRetried.insert(t.id)
             LocalServer.shared.restart()
@@ -486,13 +438,6 @@ final class Player: ObservableObject {
     }
 
     private func trackEnded() {
-        // Si faltan trozos, el reproductor de Apple da la canción por acabada a mitad: en ese caso
-        // no se salta a la siguiente, se sigue desde el mismo punto con el audio del servidor.
-        if let t = current, (attempt[t.id] ?? .hls) == .hls, let real = Hls.shared.expected(t.id), real - position > 8 {
-            endedItem = nil
-            fallback(t, reason: "se cortó en \(Int(position)) s de \(Int(real))")
-            return
-        }
         if repeatMode == 2 {
             endedItem = nil
             seek(0); player.play(); return
@@ -537,7 +482,6 @@ final class Player: ObservableObject {
         load(t, autoplay: true, at: position)
     }
 
-    var sourceName: String { current.flatMap { attempt[$0.id]?.name } ?? "-" }
     /// Solo para la prueba automática: deja la app como si iOS la hubiera dormido
     func simulateSleep() { LocalServer.shared.restart(); suspended = true }
 
@@ -561,7 +505,7 @@ final class Player: ObservableObject {
         // Este aviso llega cada segundo; si ha faltado un rato, es que iOS durmió la app
         if Date().timeIntervalSince(lastTick) > 5, player.timeControlStatus == .paused { suspended = true }
         lastTick = Date()
-        guard let item = player.currentItem, item !== endedItem, let t = current, !seeking, itemIsCurrent else { wdStuck = 0; return }
+        guard let item = player.currentItem, item !== endedItem, let t = current, !seeking else { wdStuck = 0; return }
         let raw = player.currentTime().seconds
         guard raw.isFinite else { return }
         let pos = raw
@@ -574,9 +518,6 @@ final class Player: ObservableObject {
                 print("[musicola] atascada al final (\(Int(left)) s): siguiente")
                 endedItem = item; wdStuck = 0
                 trackEnded()
-            } else if wdStuck >= 1, (attempt[t.id] ?? .hls) == .hls, Hls.shared.failure(t.id) != nil {
-                wdStuck = 0
-                fallback(t, reason: "YouTube dejó de entregar el audio en \(Int(pos)) s")
             } else if wdStuck >= 12 && pos > 1 {
                 print("[musicola] atascada a mitad: se recarga")
                 wdStuck = 0
@@ -611,7 +552,7 @@ final class Player: ObservableObject {
 
     /// Ritmo de la barra: avanza solo si de verdad suena
     private func syncRate() {
-        let r = (player.timeControlStatus == .playing && !seeking && itemIsCurrent) ? 1.0 : 0.0
+        let r = (player.timeControlStatus == .playing && !seeking) ? 1.0 : 0.0
         if r != clock.rate { position = clock.now(); clock.rate = r }
     }
 

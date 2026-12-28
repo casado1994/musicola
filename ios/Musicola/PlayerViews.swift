@@ -4,7 +4,6 @@ import SwiftUI
 /// Tocarlo o deslizarlo hacia arriba abre el reproductor completo; a los lados cambia de canción.
 struct MiniPlayer: View {
     @EnvironmentObject var p: Player
-    var glass = false // dentro de la cápsula de Liquid Glass (iOS 26): sin fondo propio
     let onOpen: () -> Void
     let onAdd: (Track) -> Void
 
@@ -12,7 +11,7 @@ struct MiniPlayer: View {
         if let t = p.current {
             ZStack(alignment: .bottom) {
                 HStack(spacing: 10) {
-                    Thumb(url: t.thumbURL, size: glass ? 34 : 42)
+                    Thumb(url: t.thumbURL, size: 42)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(t.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                         Text(t.channel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -32,11 +31,10 @@ struct MiniPlayer: View {
                         }.frame(width: 44, height: 44)
                     }.buttonStyle(.plain)
                 }
-                .padding(.leading, glass ? 12 : 6).padding(.trailing, glass ? 6 : 0).padding(.vertical, glass ? 0 : 6)
-                .frame(maxHeight: glass ? .infinity : nil)
-                ProgressLine().frame(height: 2).padding(.horizontal, glass ? 24 : 8).padding(.bottom, 1)
+                .padding(.leading, 6).padding(.vertical, 6)
+                ProgressLine().frame(height: 2).padding(.horizontal, 8).padding(.bottom, 1)
             }
-            .background(glass ? Color.clear : panel, in: RoundedRectangle(cornerRadius: 10))
+            .background(panel, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
             .onTapGesture(perform: onOpen)
             .gesture(DragGesture(minimumDistance: 20).onEnded { v in
@@ -59,7 +57,8 @@ struct FullPlayerView: View {
 
     var body: some View {
         ZStack {
-            ArtBackdrop(url: p.current?.thumbURL)
+            LinearGradient(colors: [Color(red: 0.23, green: 0.11, blue: 0.16), bg], startPoint: .top, endPoint: .center)
+                .ignoresSafeArea()
             if let t = p.current {
                 VStack(spacing: 0) {
                     top
@@ -85,14 +84,13 @@ struct FullPlayerView: View {
 
     private var top: some View {
         HStack {
-            Button(action: onClose) { Image(systemName: "chevron.down").font(.system(size: 19, weight: .semibold)).glassCircle() }
+            Button(action: onClose) { Image(systemName: "chevron.down").font(.title2).frame(width: 44, height: 44) }
             Spacer()
             Text("SONANDO AHORA").font(.caption).foregroundStyle(.secondary).kerning(1)
             Spacer()
-            Button(action: onQueue) { Image(systemName: "list.bullet").font(.system(size: 18, weight: .semibold)).glassCircle() }
+            Button(action: onQueue) { Image(systemName: "list.bullet").font(.title3).frame(width: 44, height: 44) }
         }
         .foregroundStyle(.primary)
-        .buttonStyle(.plain)
     }
 
     private func art(_ t: Track) -> some View {
@@ -101,7 +99,7 @@ struct FullPlayerView: View {
             .overlay {
                 AsyncImage(url: t.bigThumbURL) { img in img.resizable().scaledToFill() } placeholder: { panel }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 18))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
             .shadow(color: .black.opacity(0.5), radius: 20, y: 12)
             .padding(.vertical, 12)
     }
@@ -114,13 +112,11 @@ struct FullPlayerView: View {
                     Text(t.channel).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                ShareLink(item: API.shareURL(t)) {
-                    Image(systemName: "square.and.arrow.up").font(.system(size: 18, weight: .medium)).foregroundStyle(.white).glassCircle()
-                }.buttonStyle(.plain)
+                ShareLink(item: API.shareURL(t)) { Image(systemName: "square.and.arrow.up").font(.title3).foregroundStyle(.secondary) }
+                    .frame(width: 40, height: 40)
                 Button { p.toggleFav(t) } label: {
-                    Image(systemName: p.isFav(t) ? "heart.fill" : "heart").font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(p.isFav(t) ? accent : .white).glassCircle()
-                }.buttonStyle(.plain)
+                    Image(systemName: p.isFav(t) ? "heart.fill" : "heart").font(.title2).foregroundStyle(p.isFav(t) ? accent : .secondary)
+                }.frame(width: 40, height: 40)
             }
             SeekBar()
             HStack {
@@ -129,13 +125,11 @@ struct FullPlayerView: View {
                 Button { p.previous() } label: { Image(systemName: "backward.fill").font(.title) }
                 Spacer()
                 Button { p.togglePlay() } label: {
-                    Group {
-                        if p.isLoading && !p.isPlaying { ProgressView().tint(.white) }
-                        else { Image(systemName: p.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 30)).foregroundStyle(.white) }
+                    ZStack {
+                        Circle().fill(.white).frame(width: 68, height: 68)
+                        if p.isLoading && !p.isPlaying { ProgressView().tint(.black) }
+                        else { Image(systemName: p.isPlaying ? "pause.fill" : "play.fill").font(.title).foregroundStyle(.black) }
                     }
-                    .frame(width: 72, height: 72)
-                    .contentShape(Circle())
-                    .glass(Circle(), interactive: true, fallback: Color.white.opacity(0.18))
                 }
                 Spacer()
                 Button { p.next() } label: { Image(systemName: "forward.fill").font(.title) }
@@ -154,12 +148,8 @@ struct FullPlayerView: View {
             .padding(.top, 4)
             HStack {
                 Spacer()
-                Button { addTarget = t } label: { 
-                    Label("Añadir a una lista", systemImage: "text.badge.plus").font(.footnote.weight(.medium)).lineLimit(1)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .glass(Capsule(), interactive: true, fallback: Color.clear)
-                }.buttonStyle(.plain)
+                Button { addTarget = t } label: { Label("Añadir a una lista", systemImage: "text.badge.plus").font(.footnote) }
+                    .foregroundStyle(.secondary)
                 Spacer()
             }
             .padding(.top, 8)

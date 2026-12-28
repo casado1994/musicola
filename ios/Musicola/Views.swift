@@ -17,7 +17,6 @@ struct ContentView: View {
     @State private var tab: Tab = Self.initialTab()
     @State private var showFull = false
     @State private var addTarget: Track?
-    @State private var homePath = NavigationPath()
 
     static func initialTab() -> Tab {
         // Para las capturas automáticas: -tab search
@@ -34,52 +33,29 @@ struct ContentView: View {
         return .home
     }
 
-    @ViewBuilder private func screen(_ t: Tab) -> some View {
-        switch t {
-        case .home: NavigationStack(path: $homePath) { HomeView(tab: $tab) }
-        case .search: NavigationStack { SearchView() }
-        case .queue: NavigationStack { QueueView() }
-        case .favs: NavigationStack { FavoritesView() }
-        case .lists: NavigationStack { ListsView() }
-        }
-    }
-
-    @ViewBuilder private var layout: some View {
-        if #available(iOS 26.0, *) {
-            // iOS 26: la barra de menú del sistema, en Liquid Glass, con el mini reproductor
-            // flotando encima en su propia cápsula de cristal.
-            TabView(selection: $tab) {
-                ForEach(Tab.allCases, id: \.self) { t in
-                    screen(t)
-                        .tabItem { Label(t.label, systemImage: t.icon) }
-                        .badge(t == .queue ? p.queue.count : t == .lists ? p.playlists.count : 0)
-                        .tag(t)
-                }
-            }
-            .modifier(GlassMini(show: p.current != nil) {
-                MiniPlayer(glass: true, onOpen: { showFull = true }, onAdd: { addTarget = $0 })
-                    .environmentObject(p)
-            })
-        } else {
-            ZStack {
-                bg.ignoresSafeArea()
-                screen(tab)
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    if p.current != nil {
-                        MiniPlayer(onOpen: { showFull = true }, onAdd: { addTarget = $0 })
-                            .padding(.horizontal, 8).padding(.top, 4)
-                    }
-                    MenuBar(tab: $tab)
-                }
-                .background(.ultraThinMaterial)
-            }
-        }
-    }
-
     var body: some View {
-        layout
+        ZStack {
+            bg.ignoresSafeArea()
+            Group {
+                switch tab {
+                case .home: NavigationStack { HomeView(tab: $tab) }
+                case .search: NavigationStack { SearchView() }
+                case .queue: NavigationStack { QueueView() }
+                case .favs: NavigationStack { FavoritesView() }
+                case .lists: NavigationStack { ListsView() }
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                if p.current != nil {
+                    MiniPlayer(onOpen: { showFull = true }, onAdd: { addTarget = $0 })
+                        .padding(.horizontal, 8).padding(.top, 4)
+                }
+                MenuBar(tab: $tab)
+            }
+            .background(.ultraThinMaterial)
+        }
         .fullScreenCover(isPresented: $showFull) {
             FullPlayerView(onClose: { showFull = false }, onQueue: { showFull = false; tab = .queue })
                 .environmentObject(p)
@@ -90,23 +66,6 @@ struct ContentView: View {
         .environment(\.addToList, { addTarget = $0 })
         .onAppear {
             if ProcessInfo.processInfo.arguments.contains("-full"), p.current != nil { showFull = true }
-            if ProcessInfo.processInfo.arguments.contains("-openlist"), let pl = p.playlists.first { homePath.append(pl) }
-        }
-    }
-}
-
-/// Mini reproductor como accesorio de la barra de cristal (iOS 26)
-@available(iOS 26.0, *)
-struct GlassMini<Mini: View>: ViewModifier {
-    let show: Bool
-    @ViewBuilder let mini: () -> Mini
-    func body(content: Content) -> some View {
-        if #available(iOS 26.1, *) {
-            content.tabViewBottomAccessory(isEnabled: show) { mini() }
-        } else {
-            content.tabViewBottomAccessory {
-                if show { mini() } else { Text("Nada sonando").font(.subheadline).foregroundStyle(.secondary) }
-            }
         }
     }
 }
@@ -145,7 +104,7 @@ struct ToastView: View {
     var body: some View {
         if let msg = p.toast {
             Text(msg).font(.subheadline).padding(.horizontal, 14).padding(.vertical, 9)
-                .glass(Capsule(), fallback: Color(white: 0.2))
+                .background(Color(white: 0.2), in: Capsule())
                 .transition(.opacity)
                 .task(id: msg) {
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -334,25 +293,11 @@ struct HomeView: View {
             }
             .padding(.bottom, 20)
         }
-        .background(LinearGradient(colors: [accent.opacity(0.16), .clear], startPoint: .top, endPoint: .center).ignoresSafeArea())
-        // Sin título: la pantalla empieza directamente por el contenido
-        .toolbar(.hidden, for: .navigationBar)
-        .modifier(StatusBarShade())
+        .navigationTitle("Musicola")
         .navigationDestination(for: YtList.self) { YtPlaylistView(list: $0) }
         .navigationDestination(for: Playlist.self) { PlaylistView(pid: $0.id) }
         .task { await home.load() }
         .refreshable { await home.load() }
-    }
-}
-
-/// Para que la hora se lea al desplazar el inicio: en iOS 26, el difuminado del sistema
-struct StatusBarShade: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.safeAreaBar(edge: .top, spacing: 0) { Color.clear.frame(height: 1) }
-        } else {
-            content.safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 4).background(.black.opacity(0.8)) }
-        }
     }
 }
 
@@ -370,7 +315,7 @@ struct HomeCard: View {
             if let image { Thumb(url: image, size: 56) }
             else if let icon {
                 Image(systemName: icon).font(.title2).foregroundStyle(accent).frame(width: 56, height: 56)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                    .background(bg, in: RoundedRectangle(cornerRadius: 8))
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).fontWeight(.semibold).lineLimit(1)
@@ -378,15 +323,12 @@ struct HomeCard: View {
             }
             Spacer()
             Button(action: onAction) {
-                Image(systemName: action).font(.title3).foregroundStyle(.white).frame(width: 44, height: 44)
-                    .glass(Circle(), tint: accent, interactive: true, fallback: accent)
+                Image(systemName: action).font(.title3).foregroundStyle(.black).frame(width: 44, height: 44).background(accent, in: Circle())
             }.buttonStyle(.plain)
         }
         .padding(10)
-        .contentShape(Rectangle())
-        .glass(RoundedRectangle(cornerRadius: 22), tint: gradient ? accent.opacity(0.22) : nil,
-               fallback: gradient ? AnyShapeStyle(LinearGradient(colors: [accent.opacity(0.28), panel], startPoint: .leading, endPoint: .trailing))
-                                  : AnyShapeStyle(panel))
+        .background(gradient ? AnyShapeStyle(LinearGradient(colors: [accent.opacity(0.28), panel], startPoint: .leading, endPoint: .trailing))
+                             : AnyShapeStyle(panel), in: RoundedRectangle(cornerRadius: 14))
         .padding(.horizontal, 16).padding(.top, 10)
         .onTapGesture(perform: onTap)
     }
@@ -423,7 +365,7 @@ struct SearchView: View {
                     }.buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 14).padding(.vertical, 12).glass(Capsule(), interactive: true, fallback: panel).padding(.horizontal, 16).padding(.top, 8)
+            .padding(10).background(panel, in: RoundedRectangle(cornerRadius: 12)).padding(.horizontal, 16).padding(.top, 8)
             Picker("", selection: $mode) {
                 ForEach(SearchMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
@@ -550,14 +492,13 @@ struct ArtistMixCard: View {
                 preparing = true
                 Task { await p.playMix(artist); preparing = false }
             } label: {
-                Group { if preparing { ProgressView().tint(.white) } else { Image(systemName: "play.fill") } }
-                    .foregroundStyle(.white).frame(width: 44, height: 44)
-                    .glass(Circle(), tint: accent, interactive: true, fallback: accent)
+                Group { if preparing { ProgressView().tint(.black) } else { Image(systemName: "play.fill") } }
+                    .foregroundStyle(.black).frame(width: 44, height: 44).background(accent, in: Circle())
             }.buttonStyle(.plain)
         }
         .padding(10)
-        .glass(RoundedRectangle(cornerRadius: 22), tint: accent.opacity(0.22),
-               fallback: LinearGradient(colors: [accent.opacity(0.3), panel], startPoint: .leading, endPoint: .trailing))
+        .background(LinearGradient(colors: [accent.opacity(0.3), panel], startPoint: .leading, endPoint: .trailing),
+                    in: RoundedRectangle(cornerRadius: 14))
     }
 }
 
@@ -591,7 +532,6 @@ struct YtPlaylistView: View {
             }
         }
         .navigationTitle("")
-        .toolbar(.visible, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .task {
             guard data == nil else { return }
@@ -709,7 +649,6 @@ struct PlaylistView: View {
         .listStyle(.plain)
         .overlay { if pl?.tracks.isEmpty == true { Text("Lista vacía: añade canciones desde el menú ⋯").foregroundStyle(.secondary) } }
         .navigationTitle("")
-        .toolbar(.visible, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { EditButton() }
@@ -782,8 +721,8 @@ struct PlayButtons: View {
                 Button(action: onSave) {
                     Image(systemName: "plus").font(.system(size: 18, weight: .semibold))
                         .frame(width: 46, height: 46)
+                        .background(Color.white.opacity(0.1), in: Circle())
                         .foregroundStyle(.primary)
-                        .glass(Circle(), interactive: true, fallback: Color.white.opacity(0.1))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Guardar en tus listas")
@@ -801,8 +740,8 @@ struct PlayButtons: View {
             .font(.system(size: 16, weight: .semibold))
             .frame(maxWidth: .infinity, minHeight: 46)
             .padding(.horizontal, 8)
-            .foregroundStyle(filled ? Color.white : accent)
-            .glass(Capsule(), tint: filled ? accent : nil, interactive: true, fallback: filled ? accent : accent.opacity(0.15))
+            .foregroundStyle(filled ? Color.black : accent)
+            .background(filled ? accent : accent.opacity(0.15), in: Capsule())
         }
         .buttonStyle(.plain)
     }

@@ -10,14 +10,9 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
 
     func templateApplicationScene(_ scene: CPTemplateApplicationScene, didConnect controller: CPInterfaceController) {
         interface = controller
-        MainActor.assumeIsolated {
-            // El menú se pone al momento (si tarda, iOS cierra la app); los éxitos llegan después
-            let home = homeTemplate([])
-            let tabs = CPTabBarTemplate(templates: [home, favsTemplate(), listsTemplate(), queueTemplate()])
+        Task { @MainActor in
+            let tabs = CPTabBarTemplate(templates: [await homeTemplate(), favsTemplate(), listsTemplate(), queueTemplate()])
             controller.setRootTemplate(tabs, animated: false, completion: nil)
-            Task { @MainActor in
-                if let h = try? await API.home() { home.updateSections(self.homeTemplate(h.shelves).sections) }
-            }
         }
     }
 
@@ -42,7 +37,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         return i
     }
 
-    @MainActor private func homeTemplate(_ shelves: [HomeShelf]) -> CPListTemplate {
+    @MainActor private func homeTemplate() async -> CPListTemplate {
         let p = Player.shared
         var sections: [CPListSection] = []
         if !p.favs.isEmpty {
@@ -60,8 +55,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             return i
         }
         if !mixes.isEmpty { sections.append(CPListSection(items: mixes, header: "Tus mixes", sectionIndexTitle: nil)) }
-        do {
-            for sh in shelves.prefix(4) {
+        if let home = try? await API.home() {
+            for sh in home.shelves.prefix(4) {
                 let items = sh.items.prefix(8).map { l -> CPListItem in
                     let i = CPListItem(text: l.title, detailText: l.sub ?? l.author)
                     i.handler = { [weak self] _, done in

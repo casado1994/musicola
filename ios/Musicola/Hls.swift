@@ -16,7 +16,7 @@ final class Hls {
 
     struct Seg { let off: Int; let len: Int; let dur: Double }
     private struct Entry {
-        var url: URL; var userAgent: String; var initEnd: Int; var segs: [Seg]; var at: Date; var rn = 0; var expected: Double?; var stale = false
+        var url: URL; var userAgent: String; var initEnd: Int; var segs: [Seg]; var at: Date; var rn = 0; var expected: Double?
     }
 
     private let lock = NSLock()
@@ -37,18 +37,6 @@ final class Hls {
 
     /// El audio trae tiempos que no cuadran entre sí: no se usa desde el iPhone
     struct Incoherent: Error { let detail: String }
-
-    /// Canciones cuyo audio ha dejado de entregar YouTube a este iPhone (y por qué)
-    private var failures: [String: String] = [:]
-    func failure(_ id: String) -> String? { lock.lock(); defer { lock.unlock() }; return failures[id] }
-
-    /// Cambio de red: lo ya bajado sirve, pero hay que pedir direcciones nuevas para el resto
-    func networkChanged() {
-        lock.lock()
-        for k in entries.keys { entries[k]?.stale = true }
-        failures.removeAll()
-        lock.unlock()
-    }
 
     func invalidate(_ id: String) {
         lock.lock(); entries[id] = nil; lock.unlock()
@@ -151,23 +139,14 @@ final class Hls {
     }
 
     private func download(_ id: String, off: Int, len: Int) async throws -> Data {
-        var why = ""
-        if let e = entry(id), e.stale, let r = try? await Resolver.shared.resolve(id) {
-            lock.lock(); entries[id]?.url = r.url; entries[id]?.userAgent = r.userAgent; entries[id]?.stale = false; lock.unlock()
-        }
         for attempt in 0..<3 {
             guard var e = entry(id) else { throw HlsError(message: "canción caducada") }
             lock.lock(); e.rn = (entries[id]?.rn ?? 1) + 1; entries[id]?.rn = e.rn; lock.unlock()
             do {
-                if Self.testFail, e.segs.count > 3, off > e.segs[2].off { throw HlsError(message: "fallo de prueba") }
                 let d = try await Self.fetch(e.url, rn: e.rn, from: off, to: off + len - 1, ua: e.userAgent)
-                if d.count >= len || d.count > 0 && attempt == 2 {
-                    lock.lock(); failures[id] = nil; lock.unlock()
-                    return d
-                }
+                if d.count >= len || d.count > 0 && attempt == 2 { return d }
                 throw HlsError(message: "trozo incompleto (\(d.count) de \(len))")
             } catch {
-                why = error.localizedDescription
                 print("[musicola] trozo \(off) intento \(attempt): \(error.localizedDescription)")
                 // Dirección caducada o rechazada: se pide otra (mismo archivo, mismos bytes)
                 if attempt >= 0, let r = try? await Self.reresolve(id) {
@@ -175,12 +154,8 @@ final class Hls {
                 }
             }
         }
-        lock.lock(); failures[id] = why; lock.unlock()
         throw HlsError(message: "YouTube no entrega el audio")
     }
-
-    /// Solo pruebas (-testfail): YouTube deja de entregar el audio a partir del cuarto trozo
-    private static let testFail = ProcessInfo.processInfo.arguments.contains("-testfail")
 
     private static func reresolve(_ id: String) async throws -> Resolver.Resolved {
         await Resolver.shared.invalidate(id)
