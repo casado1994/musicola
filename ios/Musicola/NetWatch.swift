@@ -38,12 +38,13 @@ final class NetWatch {
     }
 }
 
+private enum RaceEvent<T: Sendable>: Sendable { case ok(Int, T), fail(Int, String), tick(Int) }
+
 /// Lanza la primera opción; si falla, o si tarda más de `stagger` segundos, lanza también la
 /// siguiente. Se queda con la primera que salga bien y cancela el resto.
 func firstGood<T: Sendable>(stagger: Double, _ ops: [@Sendable () async throws -> T]) async throws -> (Int, T, [String]) {
-    enum Ev: Sendable { case ok(Int, T), fail(Int, String), tick(Int) }
     var errors: [String] = []
-    let won: (Int, T)? = await withTaskGroup(of: Ev.self) { g in
+    let won: (Int, T)? = await withTaskGroup(of: RaceEvent<T>.self) { g in
         var launched = 0, failed = 0
         func launch() {
             let i = launched; launched += 1
