@@ -54,6 +54,21 @@ enum DemoData {
             }
             return
         }
+        // Prueba de YouTube dejando de entregar a mitad (-testfail) y de cuánto se descarga; luego, aleatorio
+        if ProcessInfo.processInfo.arguments.contains("-testfail") {
+            p.queue = tracks
+            p.playIndex(0)
+            Task {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                let rescued = Hls.shared.rescueNote(tracks[0].id) ?? "ninguno"
+                API.debug(["motor": "app iPhone", "cancion": "prueba corte",
+                           "prueba": "tras 60 s va por \(Int(p.position)) s de «\(p.current?.title ?? "-")» (\(p.sourceName)); rescates: \(rescued); trozos bajados: \(Hls.shared.downloadsNote()); sonando=\(p.isPlaying)"])
+                p.shuffle = true
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                p.next()
+            }
+            return
+        }
         // Prueba de fin de canción (-testend): salta al final y comprueba que empieza la siguiente
         if ProcessInfo.processInfo.arguments.contains("-testend") {
             p.queue = tracks

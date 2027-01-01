@@ -18,7 +18,8 @@ jobs:
       - name: Herramientas
         run: |
           xcodebuild -version
-          brew install xcodegen
+          # binario ya hecho: con brew, en Intel, tarda 12 minutos en compilarse
+          (curl -fsSL -o /tmp/xg.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip && unzip -q /tmp/xg.zip -d /tmp/xg && /tmp/xg/xcodegen/bin/xcodegen --version && echo /tmp/xg/xcodegen/bin >> "$GITHUB_PATH") || brew install xcodegen
 
       - name: Generar el proyecto de Xcode
         working-directory: ios
@@ -73,6 +74,8 @@ jobs:
           xcrun simctl launch "$UDID" com.musicola.ios -demo -testhls
           sleep 95
           xcrun simctl io "$UDID" screenshot "shots/0-sonando.png"
+          xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testfail
+          sleep 85
           xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testend
           sleep 35
           xcrun simctl launch --terminate-running-process "$UDID" com.musicola.ios -demo -testhls -testresume

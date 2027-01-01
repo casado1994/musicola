@@ -535,7 +535,10 @@ struct YtPlaylistView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             guard data == nil else { return }
-            do { data = try await API.playlist(list.id) } catch { self.error = "No se pudo abrir: \(error.localizedDescription)" }
+            do {
+                data = try await API.playlist(list.id)
+                if let f = data?.tracks.first { p.prepare(f.id) } // al darle a Reproducir, suena ya
+            } catch { self.error = "No se pudo abrir: \(error.localizedDescription)" }
         }
     }
 
